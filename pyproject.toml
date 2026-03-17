@@ -7,4 +7,5 @@ requires-python = ">=3.12"
 dependencies = [
     "pyrofork>=2.3.69",
     "TgCrypto>=1.2.5",
+    "yt-dlp>=2026.3.13",
 ]

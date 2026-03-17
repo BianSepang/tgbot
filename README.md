@@ -1,6 +1,6 @@
 # Pyrofork Telegram Bot
 
-This is a robust and maintainable Telegram bot created with Python and the [Pyrofork](https://github.com/Mayuri-Ouka/pyrofork) framework.
+This is a robust and maintainable Telegram bot created with Python and the [Pyrofork](https://github.com/Mayuri-Chan/pyrofork) framework.
 
 ## Requirements
 - Python 3.12+
@@ -48,6 +48,34 @@ uv run python main.py
 - **Ctrl+C** triggers a graceful shutdown.
 
 ## Code Structure
-- **`config.toml`**: Holds bot credentials and configuration.
-- **`main.py`**: The main bot process, encompassing configuration loading, command definitions, custom filters, and the Pyrofork client loop.
+This bot is built using a modular architecture utilizing Pyrogram's "Smart Plugins". This allows for commands and features to be neatly organized rather than cluttered in a single file.
+
+- **`config.toml`**: Holds bot credentials, API keys, and configurations.
+- **`main.py`**: The minimalist entry point script. It handles logging, binds graceful exits, initializes the `Client`, and loads all plugins.
+- **`core/`**: Central utilities directory.
+  - `config.py`: Parses the `.toml` file and safely exposes configuration variables.
+  - `filters.py`: Contains custom event filters, such as checking if a user is an administrator (`admin_filter`).
+- **`plugins/`**: The directory where all bot commands live. The client automatically registers these on startup.
+  - `general.py`, `admin.py`, etc.
 - **`pyproject.toml`** & **`uv.lock`**: Manage the project environment and dependencies securely using `uv`.
+
+## Creating New Commands (Plugins)
+Thanks to the Smart Plugin system, adding new features is incredibly easy. You just need to create a new `.py` file inside the `plugins/` directory.
+
+Here is an example structure to add an `/echo` command:
+```python
+# plugins/echo.py
+
+from pyrogram import Client, filters
+from pyrogram.types import Message
+
+@Client.on_message(filters.command("echo"))
+async def echo_command(client: Client, message: Message):
+    # Ensure there is text to echo after the command
+    if len(message.command) > 1:
+        text = message.text.split(None, 1)[1]
+        await message.reply_text(text)
+    else:
+        await message.reply_text("Please provide something to echo!")
+```
+Once you save this file, simply restart your bot and the `/echo` command will automatically register!
