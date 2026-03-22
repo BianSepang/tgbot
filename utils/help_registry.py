@@ -1,24 +1,36 @@
-from typing import Dict, List, TypedDict
+"""Command help registry utilities."""
+
+from typing import TypedDict
+
 
 class CommandInfo(TypedDict):
+    """Represents one command entry in the help menu."""
+
     command: str
     description: str
 
-# Central registry: maps a category name to a list of commands and their descriptions
-HELP_REGISTRY: Dict[str, List[CommandInfo]] = {}
+
+# Intentional process-level registry populated during plugin imports.
+HELP_REGISTRY: dict[str, list[CommandInfo]] = {}
+
 
 def register_command(category: str, command: str, description: str) -> None:
-    """
-    Registers a command to the central help registry.
-    
-    :param category: The category to group this command under (e.g., 'General', 'Admin').
-    :param command: The command name without the prefix (e.g., 'start').
-    :param description: A short description of what the command does.
+    """Registers a command in the central help registry.
+
+    Args:
+        category: Category name (for example, "General" or "Admin").
+        command: Command name without the slash prefix.
+        description: Human-readable description shown in help output.
+
+    Returns:
+        None
     """
     if category not in HELP_REGISTRY:
         HELP_REGISTRY[category] = []
-        
-    HELP_REGISTRY[category].append({
-        "command": command,
-        "description": description
-    })
+
+    HELP_REGISTRY[category].append(
+        {
+            "command": command,
+            "description": description,
+        },
+    )

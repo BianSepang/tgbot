@@ -1,8 +1,21 @@
-import sys
+"""Loads and validates runtime bot configuration from TOML."""
+
 import logging
+import sys
 import tomllib
+from typing import TypedDict, cast
 
 logger = logging.getLogger(__name__)
+
+
+class BotConfig(TypedDict, total=False):
+    """Shape of the `[bot]` section in config.toml."""
+
+    api_id: int
+    api_hash: str
+    bot_token: str
+    admins: list[int]
+
 
 # Load configuration
 try:
@@ -16,10 +29,12 @@ except tomllib.TOMLDecodeError:
     sys.exit(1)
 
 BOT_CONFIG = config.get("bot", {})
-API_ID = BOT_CONFIG.get("api_id")
-API_HASH = BOT_CONFIG.get("api_hash")
-BOT_TOKEN = BOT_CONFIG.get("bot_token")
-ADMIN_IDS = BOT_CONFIG.get("admins", [])
+BOT_CONFIG_TYPED = cast(BotConfig, BOT_CONFIG)
+
+API_ID: int | None = BOT_CONFIG_TYPED.get("api_id")
+API_HASH: str | None = BOT_CONFIG_TYPED.get("api_hash")
+BOT_TOKEN: str | None = BOT_CONFIG_TYPED.get("bot_token")
+ADMIN_IDS: list[int] = list(BOT_CONFIG_TYPED.get("admins", []))
 
 if not all([API_ID, API_HASH, BOT_TOKEN]):
     logger.error("API_ID, API_HASH, or BOT_TOKEN is missing in config.toml.")

@@ -1,182 +1,356 @@
+"""YouTube download and search command handlers."""
+
 import asyncio
 import logging
 import os
 import time
-import uuid
 import urllib.parse
+import uuid
+from typing import Literal, TypedDict, cast
 
 from pyrogram import Client, filters
-from pyrogram.errors import FloodWait
-from pyrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardButtonBuy,
+    InlineKeyboardMarkup,
+    Message,
+)
+from yt_dlp.utils import DownloadError
 
 from utils.download_upload import upload_progress
 from utils.help_registry import register_command
-from utils.ytdl_utils import YTDL_STATE, YTSEARCH_STATE, fetch_formats, download_video, fetch_search_results
+from utils.download_upload import UploadProgressState
+from utils.ytdl_utils import download_video, fetch_formats, fetch_search_results
+
+
+class YtdlSession(TypedDict, total=False):
+    """Runtime state for a pending ytdl interaction."""
+
+    url: str
+    timestamp: float
+    type: Literal["audio", "video"]
+    info: dict[str, object]
+
+
+class YtSearchSession(TypedDict):
+    """Runtime state for cached YouTube search results."""
+
+    results: list[dict[str, object]]
+    timestamp: float
+
+
+YTDL_STATE_ATTR = "_ytdl_state"
+YTSEARCH_STATE_ATTR = "_ytsearch_state"
 
 logger = logging.getLogger(__name__)
 
-# Ensure the temporary downloads directory exists
 os.makedirs("downloads", exist_ok=True)
 
-register_command("Media", "ytdl", "Interactive video/audio downloader and search. Use /ytdl <URL or search query>")
-@Client.on_message(filters.command("ytdl"))
+
+def _get_ytdl_state(client: Client) -> dict[str, YtdlSession]:
+    """Returns per-client ytdl state storage.
+
+    Args:
+        client: Active bot client instance.
+
+    Returns:
+        Mapping from short session IDs to ytdl sessions.
+    """
+    state = getattr(client, YTDL_STATE_ATTR, None)
+    if not isinstance(state, dict):
+        state = {}
+        setattr(client, YTDL_STATE_ATTR, state)
+    return cast(dict[str, YtdlSession], state)
+
+
+def _get_ytsearch_state(client: Client) -> dict[str, YtSearchSession]:
+    """Returns per-client ytsearch state storage.
+
+    Args:
+        client: Active bot client instance.
+
+    Returns:
+        Mapping from short session IDs to search sessions.
+    """
+    state = getattr(client, YTSEARCH_STATE_ATTR, None)
+    if not isinstance(state, dict):
+        state = {}
+        setattr(client, YTSEARCH_STATE_ATTR, state)
+    return cast(dict[str, YtSearchSession], state)
+
+
+register_command(
+    "Media",
+    "ytdl",
+    "Interactive video/audio downloader and search. Use /ytdl <URL or query>",
+)
+
+
+@Client.on_message(filters.command("ytdl"))  # pyright: ignore[reportArgumentType]
 async def ytdl_command(client: Client, message: Message) -> None:
+    """Handles ytdl command for direct URLs and text search queries.
+
+    Args:
+        client: Active bot client.
+        message: Incoming command message.
+
+    Returns:
+        None
+    """
     if len(message.command) < 2:
         await message.reply_text("Usage: `/ytdl <URL or search query>`")
         return
-        
+
+    ytdl_state = _get_ytdl_state(client)
+    ytsearch_state = _get_ytsearch_state(client)
     input_text = " ".join(message.command[1:])
-    
-    # Simple strict URL check
+
     parsed = urllib.parse.urlparse(input_text)
     is_url = bool(parsed.scheme and parsed.netloc)
-    
+
     if is_url:
         short_id = uuid.uuid4().hex[:8]
-        
-        YTDL_STATE[short_id] = {
+
+        ytdl_state[short_id] = {
             "url": input_text,
-            "timestamp": time.time()
+            "timestamp": time.time(),
         }
-        
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🎵 Audio", callback_data=f"ytdl_type_{short_id}_audio"),
-             InlineKeyboardButton("🎬 Video", callback_data=f"ytdl_type_{short_id}_video")]
-        ])
-        
-        await message.reply_text("What would you like to download?", reply_markup=keyboard)
+
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "🎵 Audio",
+                        callback_data=f"ytdl_type_{short_id}_audio",
+                    ),
+                    InlineKeyboardButton(
+                        "🎬 Video",
+                        callback_data=f"ytdl_type_{short_id}_video",
+                    ),
+                ],
+            ],
+        )
+
+        await message.reply_text(
+            "What would you like to download?", reply_markup=keyboard
+        )
     else:
-        status_msg = await message.reply_text(f"🔍 **Searching YouTube for:** `{input_text}`...")
-        
+        status_msg = await message.reply_text(
+            f"🔍 **Searching YouTube for:** `{input_text}`..."
+        )
+
         try:
             loop = asyncio.get_running_loop()
             info = await loop.run_in_executor(None, fetch_search_results, input_text)
-            
-            entries = info.get("entries", [])
+
+            entries_raw = info.get("entries", [])
+            entries: list[dict[str, object]] = []
+            if isinstance(entries_raw, list):
+                for entry in entries_raw:
+                    if isinstance(entry, dict):
+                        entries.append(entry)
+
             if not entries:
                 await status_msg.edit_text("❌ No results found.")
                 return
-                
+
             short_id = uuid.uuid4().hex[:8]
-            YTSEARCH_STATE[short_id] = {
+            ytsearch_state[short_id] = {
                 "results": entries,
-                "timestamp": time.time()
+                "timestamp": time.time(),
             }
-            
-            buttons = []
+
+            buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
             for i, entry in enumerate(entries):
                 title = entry.get("title", "Unknown Title")
-                # Truncate title to avoid extremely wide buttons
-                display_title = (title[:40] + '...') if len(title) > 40 else title
-                
-                buttons.append([
-                    InlineKeyboardButton(
-                        f"{i+1}. {display_title}", 
-                        callback_data=f"yts_{short_id}_{i}"
-                    )
-                ])
-                
+                title_text = title if isinstance(title, str) else "Unknown Title"
+                display_title = (
+                    f"{title_text[:40]}..." if len(title_text) > 40 else title_text
+                )
+                buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            f"{i + 1}. {display_title}",
+                            callback_data=f"yts_{short_id}_{i}",
+                        ),
+                    ],
+                )
+
             keyboard = InlineKeyboardMarkup(buttons)
-            await status_msg.edit_text(f"**Search results for:** `{input_text}`", reply_markup=keyboard)
-            
-        except Exception as e:
-            logger.error(f"ytsearch error: {e}", exc_info=True)
-            await status_msg.edit_text(f"❌ **An error occurred during search:**\n`{str(e)}`")
+            await status_msg.edit_text(
+                f"**Search results for:** `{input_text}`",
+                reply_markup=keyboard,
+            )
+
+        except (DownloadError, OSError, RuntimeError, ValueError) as err:
+            logger.error(f"ytsearch error: {err}", exc_info=True)
+            await status_msg.edit_text(
+                f"❌ **An error occurred during search:**\n`{err}`",
+            )
 
 
-@Client.on_callback_query(filters.regex(r"^ytdl_type_([a-f0-9]{8})_(audio|video)$"))
+@Client.on_callback_query(  # pyright: ignore[reportArgumentType]
+    filters.regex(r"^ytdl_type_([a-f0-9]{8})_(audio|video)$"),  # pyright: ignore[reportArgumentType]
+)
 async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> None:
+    """Handles media type selection before format selection.
+
+    Args:
+        client: Active bot client.
+        query: Callback query with session and type.
+
+    Returns:
+        None
+    """
+    ytdl_state = _get_ytdl_state(client)
     short_id = query.matches[0].group(1)
-    media_type = query.matches[0].group(2)
-    
-    if short_id not in YTDL_STATE:
+    media_type = cast(Literal["audio", "video"], query.matches[0].group(2))
+
+    if short_id not in ytdl_state:
         await query.answer("Session expired or invalid.", show_alert=True)
         return
-        
-    YTDL_STATE[short_id]["type"] = media_type
-    
+
+    ytdl_state[short_id]["type"] = media_type
+
     await query.edit_message_text("🔄 Fetching available formats... Please wait.")
-    
+
     loop = asyncio.get_running_loop()
-    url = YTDL_STATE[short_id]["url"]
-    
+    url = ytdl_state[short_id].get("url")
+    if not isinstance(url, str):
+        await query.edit_message_text("❌ Session data is invalid.")
+        return
+
     try:
         info = await loop.run_in_executor(None, fetch_formats, url)
-        YTDL_STATE[short_id]["info"] = info
-        
-        buttons = []
-        formats = info.get("formats", [])
-        
+        ytdl_state[short_id]["info"] = dict(info)
+
+        buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
+        formats_raw = info.get("formats", [])
+        formats: list[dict[str, object]] = []
+        if isinstance(formats_raw, list):
+            for item in formats_raw:
+                if isinstance(item, dict):
+                    formats.append(item)
+
         if media_type == "video":
-            # Filter standard resolutions
-            resolutions = {}
-            for f in formats:
-                if f.get("vcodec") != "none" and f.get("height"):
-                    h = f.get("height")
-                    # Keep common resolutions and prefer mp4/avc if available
-                    if h in [1080, 720, 480, 360]:
-                        resolutions[h] = f.get("format_id")
-                        
-            # If no standard resolutions found, just offer best overall
+            resolutions: dict[int, str] = {}
+            for fmt in formats:
+                vcodec = fmt.get("vcodec")
+                height = fmt.get("height")
+                format_value = fmt.get("format_id")
+                if vcodec == "none" or not isinstance(height, int):
+                    continue
+                if height in [1080, 720, 480, 360] and isinstance(format_value, str):
+                    resolutions[height] = format_value
+
             if not resolutions:
-                buttons.append([InlineKeyboardButton("🌟 Best Video+Audio", callback_data=f"ytdl_dl_{short_id}_best")])
+                buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            "🌟 Best Video+Audio",
+                            callback_data=f"ytdl_dl_{short_id}_best",
+                        ),
+                    ],
+                )
             else:
                 for h in sorted(resolutions.keys(), reverse=True):
-                    # For video we want video+audio together usually, so we'll append +bestaudio later
                     fid = f"{resolutions[h]}+bestaudio"
-                    buttons.append([InlineKeyboardButton(f"🎬 {h}p", callback_data=f"ytdl_dl_{short_id}_{fid}")])
-                    
-        else: # audio
-            # Audio is simpler, usually just offer a best audio standard MP3 conversion
-            buttons.append([InlineKeyboardButton("🎵 High Quality (MP3)", callback_data=f"ytdl_dl_{short_id}_bestaudio")])
-            
+                    buttons.append(
+                        [
+                            InlineKeyboardButton(
+                                f"🎬 {h}p",
+                                callback_data=f"ytdl_dl_{short_id}_{fid}",
+                            ),
+                        ],
+                    )
+
+        else:
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        "🎵 High Quality (MP3)",
+                        callback_data=f"ytdl_dl_{short_id}_bestaudio",
+                    ),
+                ],
+            )
+
         if not buttons:
-             buttons.append([InlineKeyboardButton("🎥 Default Quality", callback_data=f"ytdl_dl_{short_id}_best")])
-             
-        # Re-fetch the message to update it with the formatted options
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        "🎥 Default Quality",
+                        callback_data=f"ytdl_dl_{short_id}_best",
+                    ),
+                ],
+            )
+
         keyboard = InlineKeyboardMarkup(buttons)
-        await query.edit_message_text(f"**{info.get('title', 'Select Format')}**\nSelect your desired quality:", reply_markup=keyboard)
-        
-    except Exception as e:
-        logger.error(f"ytdl extract info error: {e}", exc_info=True)
-        await query.edit_message_text(f"❌ Failed to fetch formats: {e}")
+        title = info.get("title", "Select Format")
+        title_text = title if isinstance(title, str) else "Select Format"
+        await query.edit_message_text(
+            f"**{title_text}**\nSelect your desired quality:",
+            reply_markup=keyboard,
+        )
+
+    except (DownloadError, OSError, RuntimeError, ValueError) as err:
+        logger.error(f"ytdl extract info error: {err}", exc_info=True)
+        await query.edit_message_text(f"❌ Failed to fetch formats: {err}")
 
 
-@Client.on_callback_query(filters.regex(r"^ytdl_dl_([a-f0-9]{8})_(.*)$"))
+@Client.on_callback_query(  # pyright: ignore[reportArgumentType]
+    filters.regex(r"^ytdl_dl_([a-f0-9]{8})_(.*)$"),  # pyright: ignore[reportArgumentType]
+)
 async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
+    """Downloads selected media format and uploads it back to chat.
+
+    Args:
+        client: Active bot client.
+        query: Callback query with selected format.
+
+    Returns:
+        None
+    """
+    ytdl_state = _get_ytdl_state(client)
     short_id = query.matches[0].group(1)
     format_id = query.matches[0].group(2)
-    
-    if short_id not in YTDL_STATE:
+
+    if short_id not in ytdl_state:
         await query.answer("Session expired or invalid.", show_alert=True)
         return
-        
-    session = YTDL_STATE[short_id]
-    url = session["url"]
-    is_audio = session["type"] == "audio"
-    
-    # Handle 'best' formats which aren't literal yt-dlp string constants if they are complex IDs
+
+    session = ytdl_state[short_id]
+    url = session.get("url")
+    media_type = session.get("type")
+    if not isinstance(url, str) or media_type not in {"audio", "video"}:
+        await query.edit_message_text("❌ Session data is invalid.")
+        return
+
+    is_audio = media_type == "audio"
+
     if format_id == "best":
-       format_id = "bestvideo+bestaudio/best" if not is_audio else "bestaudio/best"
-       
+        format_id = "bestvideo+bestaudio/best" if not is_audio else "bestaudio/best"
+
     await query.edit_message_text(f"⏳ **Downloading...**\n(Format ID: `{format_id}`)")
-    
-    file_path = None
+
+    file_path: str | None = None
     try:
         loop = asyncio.get_running_loop()
-        dl_info = await loop.run_in_executor(None, download_video, url, format_id, is_audio)
+        dl_info = await loop.run_in_executor(
+            None, download_video, url, format_id, is_audio
+        )
         file_path = dl_info["file_path"]
-        
+
         await query.edit_message_text("📤 **Preparing upload...**")
-        state = {'last_update': time.time()}
-        
+        state: UploadProgressState = {"last_update": time.time()}
+
         if is_audio:
             await client.send_audio(
                 chat_id=query.message.chat.id,
                 audio=file_path,
                 caption=f"🎵 **{dl_info['title']}**",
                 progress=upload_progress,
-                progress_args=(query.message, state)
+                progress_args=(query.message, state),
             )
         else:
             await client.send_video(
@@ -184,77 +358,95 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
                 video=file_path,
                 caption=f"🎥 **{dl_info['title']}**",
                 progress=upload_progress,
-                progress_args=(query.message, state)
+                progress_args=(query.message, state),
             )
-            
+
         await query.message.delete()
-        
-    except Exception as e:
-        logger.error(f"ytdl error: {e}", exc_info=True)
-        await query.edit_message_text(f"❌ **An error occurred:**\n{str(e)}")
-        
+
+    except (DownloadError, OSError, RuntimeError, ValueError) as err:
+        logger.error(f"ytdl error: {err}", exc_info=True)
+        await query.edit_message_text(f"❌ **An error occurred:**\n{err}")
+
     finally:
-        # Cleanup file
         if file_path and os.path.exists(file_path):
             try:
                 os.remove(file_path)
                 logger.info(f"Cleaned up file: {file_path}")
-            except Exception as cleanup_err:
+            except OSError as cleanup_err:
                 logger.warning(f"Failed to cleanup {file_path}: {cleanup_err}")
-                
-        # Cleanup state memory
-        if short_id in YTDL_STATE:
-            del YTDL_STATE[short_id]
+
+        if short_id in ytdl_state:
+            del ytdl_state[short_id]
 
 
-@Client.on_callback_query(filters.regex(r"^yts_([a-f0-9]{8})_(\d+)$"))
+@Client.on_callback_query(  # pyright: ignore[reportArgumentType]
+    filters.regex(r"^yts_([a-f0-9]{8})_(\d+)$"),  # pyright: ignore[reportArgumentType]
+)
 async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> None:
+    """Converts a selected search result into a standard ytdl flow.
+
+    Args:
+        client: Active bot client.
+        query: Callback query with search result index.
+
+    Returns:
+        None
     """
-    Handles when a user clicks a specific search result.
-    Transforms the state into a ytdl request and prompts the Audio/Video selection.
-    """
+    ytdl_state = _get_ytdl_state(client)
+    ytsearch_state = _get_ytsearch_state(client)
     short_id = query.matches[0].group(1)
     index = int(query.matches[0].group(2))
-    
-    if short_id not in YTSEARCH_STATE:
+
+    if short_id not in ytsearch_state:
         await query.answer("Search session expired.", show_alert=True)
         return
-        
-    session = YTSEARCH_STATE[short_id]
+
+    session = ytsearch_state[short_id]
     results = session.get("results", [])
-    
+
     if index >= len(results):
         await query.answer("Invalid result.", show_alert=True)
         return
-        
+
     selected_video = results[index]
-    video_url = selected_video.get("url") or selected_video.get("webpage_url")
-    
-    # If it's a raw video ID, construct the full url
+    url_value = selected_video.get("url") or selected_video.get("webpage_url")
+    video_url = url_value if isinstance(url_value, str) else ""
+
     if video_url and not video_url.startswith("http"):
         video_url = f"https://www.youtube.com/watch?v={video_url}"
-        
+
     if not video_url:
         await query.answer("Could not resolve video URL.", show_alert=True)
         return
-        
-    # --- Transfer logic seamlessly over to YTDL_STATE workflow ---
+
     ytdl_short_id = uuid.uuid4().hex[:8]
-    YTDL_STATE[ytdl_short_id] = {
+    ytdl_state[ytdl_short_id] = {
         "url": video_url,
-        "timestamp": time.time()
+        "timestamp": time.time(),
     }
-    
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎵 Audio", callback_data=f"ytdl_type_{ytdl_short_id}_audio"),
-         InlineKeyboardButton("🎬 Video", callback_data=f"ytdl_type_{ytdl_short_id}_video")]
-    ])
-    
-    await query.edit_message_text(
-        f"**Selected:** [{selected_video.get('title', 'Video')}]({video_url})\n\nWhat would you like to download?", 
-        reply_markup=keyboard,
-        disable_web_page_preview=True
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "🎵 Audio",
+                    callback_data=f"ytdl_type_{ytdl_short_id}_audio",
+                ),
+                InlineKeyboardButton(
+                    "🎬 Video",
+                    callback_data=f"ytdl_type_{ytdl_short_id}_video",
+                ),
+            ],
+        ],
     )
-    
-    # Clean up the search state since we have moved on
-    del YTSEARCH_STATE[short_id]
+
+    title = selected_video.get("title", "Video")
+    title_text = title if isinstance(title, str) else "Video"
+    await query.edit_message_text(
+        f"**Selected:** [{title_text}]({video_url})\n\n"
+        "What would you like to download?",
+        reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
+
+    del ytsearch_state[short_id]

@@ -1,41 +1,90 @@
+"""Blocking yt-dlp utility functions executed via asyncio executors."""
+
+from collections.abc import Mapping
 import os
+from typing import TypedDict
+
 import yt_dlp
 
-YTDL_STATE = {}
-YTSEARCH_STATE = {}
 
-def fetch_formats(url: str) -> dict:
+class DownloadResult(TypedDict):
+    """Represents downloaded media metadata used by upload handlers."""
+
+    file_path: str
+    title: str
+
+
+class YdlAudioPostprocessor(TypedDict):
+    """Shape of the FFmpeg audio postprocessor options."""
+
+    key: str
+    preferredcodec: str
+    preferredquality: str
+
+
+class YdlOptions(TypedDict, total=False):
+    """Subset of yt-dlp options used by this bot."""
+
+    quiet: bool
+    no_warnings: bool
+    format: str
+    outtmpl: str
+    postprocessors: list[YdlAudioPostprocessor]
+    extract_flat: str
+
+
+def fetch_formats(url: str) -> Mapping[str, object]:
+    """Extracts available stream formats for a given media URL.
+
+    Args:
+        url: URL for media to inspect.
+
+    Returns:
+        Mapping with metadata and available formats.
+
+    Raises:
+        ValueError: If yt-dlp returns unexpected non-dict metadata.
     """
-    Blocking function to extract available formats info using yt-dlp without downloading.
-    Should be run in an executor.
-    """
-    ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
+    options: YdlOptions = {
+        "quiet": True,
+        "no_warnings": True,
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        return ydl.extract_info(url, download=False)
+    with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
+        info = ydl.extract_info(url, download=False)
+    if isinstance(info, dict):
+        return info
+    raise ValueError("yt-dlp returned an unexpected metadata type")
 
-def download_video(url: str, format_id: str, is_audio: bool) -> dict:
+
+def download_video(url: str, format_id: str, is_audio: bool) -> DownloadResult:
+    """Downloads selected media and returns upload metadata.
+
+    Args:
+        url: Source media URL.
+        format_id: yt-dlp format selector.
+        is_audio: True for audio conversion workflow.
+
+    Returns:
+        DownloadResult containing file path and title.
     """
-    Blocking function to download the selected format using yt-dlp.
-    """
-    ydl_opts = {
-        'format': format_id,
-        'outtmpl': 'downloads/%(title)s.%(ext)s',
-        'quiet': True,
-        'no_warnings': True,
+    options: YdlOptions = {
+        "format": format_id,
+        "outtmpl": "downloads/%(title)s.%(ext)s",
+        "quiet": True,
+        "no_warnings": True,
     }
 
     if is_audio:
-        ydl_opts['format'] = format_id if format_id else 'bestaudio/best'
-        ydl_opts['postprocessors'] = [{
-            'key': 'FFmpegExtractAudio',
-            'preferredcodec': 'mp3',
-            'preferredquality': '192',
-        }]
+        options["format"] = format_id if format_id else "bestaudio/best"
+        options["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            },
+        ]
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+    with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
         info = ydl.extract_info(url, download=True)
         file_path = ydl.prepare_filename(info)
 
@@ -45,25 +94,36 @@ def download_video(url: str, format_id: str, is_audio: bool) -> dict:
                 file_path = base_path + ".mp3"
         elif not os.path.exists(file_path):
             base_path = os.path.splitext(file_path)[0]
-            for ext in ['.mkv', '.mp4', '.webm']:
+            for ext in [".mkv", ".mp4", ".webm"]:
                 if os.path.exists(base_path + ext):
                     file_path = base_path + ext
                     break
 
         return {
             "file_path": file_path,
-            "title": info.get("title", "Unknown Media")
+            "title": str(info.get("title", "Unknown Media")),
         }
 
-def fetch_search_results(query: str) -> dict:
+
+def fetch_search_results(query: str) -> Mapping[str, object]:
+    """Searches YouTube and returns result metadata.
+
+    Args:
+        query: Free-text YouTube search query.
+
+    Returns:
+        Mapping with extracted search entries.
+
+    Raises:
+        ValueError: If yt-dlp returns unexpected non-dict metadata.
     """
-    Blocking function to search YouTube utilizing yt-dlp.
-    """
-    ydl_opts = {
-        'extract_flat': 'in_playlist',
-        'quiet': True,
-        'no_warnings': True,
+    options: YdlOptions = {
+        "extract_flat": "in_playlist",
+        "quiet": True,
+        "no_warnings": True,
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        # Search the first 10 results
-        return ydl.extract_info(f"ytsearch10:{query}", download=False)
+    with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
+        info = ydl.extract_info(f"ytsearch10:{query}", download=False)
+    if isinstance(info, dict):
+        return info
+    raise ValueError("yt-dlp returned an unexpected search payload type")

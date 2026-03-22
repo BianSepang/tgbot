@@ -1,11 +1,14 @@
+"""Main bot entrypoint and process lifecycle handling."""
+
 import asyncio
 import logging
+import os
 import signal
 import sys
-from typing import Any
+from types import FrameType
 
-from pyrogram import Client
 from core.config import API_ID, API_HASH, BOT_TOKEN
+from pyrogram import Client
 
 logging.basicConfig(
     level=logging.INFO,
@@ -23,26 +26,45 @@ app = Client(
     plugins=dict(root="plugins"),
 )
 
-def graceful_exit(signum: int, frame: Any) -> None:
-    """Handle graceful shutdown via SIGINT/SIGTERM (Ctrl+C)."""
+
+def graceful_exit(signum: int, frame: FrameType | None) -> None:
+    """Schedules graceful bot shutdown when receiving a process signal.
+
+    Args:
+        signum: POSIX signal number.
+        frame: Current stack frame captured by the signal handler.
+
+    Returns:
+        None
+    """
+    del frame
     logger.info(f"Received signal {signum}. Shutting down gracefully...")
     try:
         loop = asyncio.get_running_loop()
         loop.create_task(app.stop())
-    except Exception:
+    except RuntimeError:
         pass
+
+
+def _restart_process() -> None:
+    """Restarts the current Python process.
+
+    Returns:
+        None
+    """
+    os.execl(sys.executable, sys.executable, "main.py")
+
 
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, graceful_exit)
     signal.signal(signal.SIGTERM, graceful_exit)
-    
+
     logger.info("Bot is starting...")
     try:
         app.run()
-    except Exception as e:
-        logger.error(f"Bot encountered an error: {e}")
-        
+    except (OSError, RuntimeError) as err:
+        logger.error(f"Bot encountered an error: {err}")
+
     if getattr(app, "wants_restart", False):
         logger.info("Restart flag detected. Restarting process...")
-        import os
-        os.execl(sys.executable, sys.executable, "main.py")
+        _restart_process()
