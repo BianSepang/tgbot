@@ -80,6 +80,27 @@ def _format_megabytes(value: float) -> str:
     return f"{value / (1024 * 1024):.2f} MB"
 
 
+def _format_duration(duration_seconds: int | float | None) -> str:
+    """Formats seconds into HH:MM:SS or MM:SS.
+
+    Args:
+        duration_seconds: Duration in seconds.
+
+    Returns:
+        Formatted duration text.
+    """
+    if not isinstance(duration_seconds, (int, float)) or duration_seconds < 0:
+        return "Unknown"
+
+    total = int(duration_seconds)
+    hours, remainder = divmod(total, 3600)
+    minutes, seconds = divmod(remainder, 60)
+
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes:02d}:{seconds:02d}"
+
+
 def _build_progress_bar(percentage: float, width: int = 12) -> str:
     """Builds a fixed-width ASCII progress bar.
 
@@ -92,7 +113,7 @@ def _build_progress_bar(percentage: float, width: int = 12) -> str:
     """
     clamped = max(0.0, min(100.0, percentage))
     filled = int(round((clamped / 100.0) * width))
-    return f"[{'#' * filled}{'-' * (width - filled)}]"
+    return f"[{'●' * filled}{'○' * (width - filled)}]"
 
 
 def _build_download_status_text(
@@ -206,7 +227,13 @@ async def ytdl_command(client: Client, message: Message) -> None:
         None
     """
     if len(message.command) < 2:
-        await message.reply_text("Usage: `/ytdl <URL or search query>`")
+        await message.reply_text(
+            "**Usage:** `/ytdl <URL or search query>`\n\n"
+            "**Examples:**\n"
+            "• `/ytdl https://www.youtube.com/watch?v=dQw4w9WgXcQ`\n"
+            "• `/ytdl lo-fi hip hop radio`\n"
+            "• `/ytdl never gonna give you up`",
+        )
         return
 
     ytdl_state = _get_ytdl_state(client)
@@ -661,16 +688,51 @@ async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> Non
                     callback_data=f"ytdl_type_{ytdl_short_id}_video",
                 ),
             ],
+            [
+                InlineKeyboardButton(
+                    "❌ Cancel",
+                    callback_data=f"ytdl_cancel_{ytdl_short_id}",
+                ),
+            ],
         ],
     )
 
     title = selected_video.get("title", "Video")
     title_text = title if isinstance(title, str) else "Video"
+    duration_text = _format_duration(cast(int | float | None, selected_video.get("duration")))
+    channel_value = selected_video.get("channel") or selected_video.get("uploader")
+    channel_text = channel_value if isinstance(channel_value, str) else "Unknown"
     await query.edit_message_text(
-        f"**Selected:** [{title_text}]({video_url})\n\n"
-        "What would you like to download?",
+        "**✅ Video Selected**\n\n"
+        f"**Title:** [{title_text}]({video_url})\n"
+        f"**Duration:** `{duration_text}`\n"
+        f"**Channel:** `{channel_text}`\n\n"
+        "Choose what you want to download:",
         reply_markup=keyboard,
         disable_web_page_preview=True,
     )
 
     del ytsearch_state[short_id]
+
+
+@Client.on_callback_query(  # pyright: ignore[reportArgumentType]
+    filters.regex(r"^ytdl_cancel_([a-f0-9]{8})$"),  # pyright: ignore[reportArgumentType]
+)
+async def handle_ytdl_cancel(client: Client, query: CallbackQuery) -> None:
+    """Cancels a pending ytdl selection and removes temporary state.
+
+    Args:
+        client: Active bot client.
+        query: Callback query containing ytdl short session id.
+
+    Returns:
+        None
+    """
+    ytdl_state = _get_ytdl_state(client)
+    short_id = query.matches[0].group(1)
+
+    if short_id in ytdl_state:
+        del ytdl_state[short_id]
+
+    await query.answer("Cancelled")
+    await query.message.delete()
