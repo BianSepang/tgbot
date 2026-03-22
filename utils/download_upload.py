@@ -8,10 +8,28 @@ from pyrogram.errors import FloodWait, RPCError
 from pyrogram.types import Message
 
 
+UPLOAD_UPDATE_INTERVAL_SECONDS = 5.0
+
+
 class UploadProgressState(TypedDict):
     """Stores mutable upload progress metadata."""
 
     last_update: float
+
+
+def _build_progress_bar(percentage: float, width: int = 12) -> str:
+    """Builds a fixed-width ASCII progress bar.
+
+    Args:
+        percentage: Completion percentage from 0.0 to 100.0.
+        width: Number of slots in the bar.
+
+    Returns:
+        A progress bar string like [####------].
+    """
+    clamped = max(0.0, min(100.0, percentage))
+    filled = int(round((clamped / 100.0) * width))
+    return f"[{'#' * filled}{'-' * (width - filled)}]"
 
 
 async def upload_progress(
@@ -32,16 +50,17 @@ async def upload_progress(
         None
     """
     now = time.time()
-    if now - state["last_update"] > 2.0 or current == total:
+    if now - state["last_update"] > UPLOAD_UPDATE_INTERVAL_SECONDS or current == total:
         state["last_update"] = now
 
         percentage = current * 100 / total if total else 0
         current_mb = current / (1024 * 1024)
         total_mb = total / (1024 * 1024)
+        progress_bar = _build_progress_bar(percentage)
 
         text = (
             "📤 **Uploading...**\n\n"
-            f"**Progress:** {percentage:.1f}%\n"
+            f"{progress_bar} **{percentage:.1f}%**\n"
             f"**Size:** {current_mb:.2f} MB / {total_mb:.2f} MB"
         )
 

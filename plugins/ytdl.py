@@ -9,6 +9,7 @@ import uuid
 from typing import Literal, TypedDict, cast
 
 from pyrogram import Client, filters
+from pyrogram.errors import FloodWait, RPCError
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -18,10 +19,16 @@ from pyrogram.types import (
 )
 from yt_dlp.utils import DownloadError
 
+from utils.download_upload import UploadProgressState
 from utils.download_upload import upload_progress
 from utils.help_registry import register_command
-from utils.download_upload import UploadProgressState
-from utils.ytdl_utils import download_video, fetch_formats, fetch_search_results
+from utils.ytdl_utils import (
+    DownloadResult,
+    DownloadProgress,
+    download_video,
+    fetch_formats,
+    fetch_search_results,
+)
 
 
 class YtdlSession(TypedDict, total=False):
@@ -45,7 +52,107 @@ YTSEARCH_STATE_ATTR = "_ytsearch_state"
 
 logger = logging.getLogger(__name__)
 
+STATUS_UPDATE_INTERVAL_SECONDS = 5.0
+
 os.makedirs("downloads", exist_ok=True)
+
+
+class DownloadStatusState(TypedDict):
+    """Mutable status state used to render download progress updates."""
+
+    status: str
+    downloaded_bytes: float
+    total_bytes: float
+    total_bytes_estimate: float
+    speed: float
+    eta: float
+
+
+def _format_megabytes(value: float) -> str:
+    """Formats bytes as megabytes for UI output.
+
+    Args:
+        value: Byte count.
+
+    Returns:
+        Formatted size string.
+    """
+    return f"{value / (1024 * 1024):.2f} MB"
+
+
+def _build_progress_bar(percentage: float, width: int = 12) -> str:
+    """Builds a fixed-width ASCII progress bar.
+
+    Args:
+        percentage: Completion percentage from 0.0 to 100.0.
+        width: Number of slots in the bar.
+
+    Returns:
+        A progress bar string.
+    """
+    clamped = max(0.0, min(100.0, percentage))
+    filled = int(round((clamped / 100.0) * width))
+    return f"[{'#' * filled}{'-' * (width - filled)}]"
+
+
+def _build_download_status_text(
+    format_id: str,
+    state: DownloadStatusState,
+) -> str:
+    """Renders Telegram text for the current download phase.
+
+    Args:
+        format_id: Selected yt-dlp format id.
+        state: Current download progress status.
+
+    Returns:
+        Markdown text for status message updates.
+    """
+    downloaded = state.get("downloaded_bytes", 0.0)
+    total = state.get("total_bytes") or state.get("total_bytes_estimate") or 0.0
+    percentage = (downloaded * 100.0 / total) if total > 0 else 0.0
+    progress_bar = _build_progress_bar(percentage)
+    speed = state.get("speed", 0.0)
+    eta = state.get("eta", 0.0)
+
+    lines = [
+        "⏳ **Downloading...**",
+        f"**Format:** `{format_id}`",
+        "",
+        f"{progress_bar} **{percentage:.1f}%**",
+    ]
+
+    if total > 0:
+        lines.append(f"**Size:** {_format_megabytes(downloaded)} / {_format_megabytes(total)}")
+    else:
+        lines.append(f"**Downloaded:** {_format_megabytes(downloaded)}")
+
+    if speed > 0:
+        lines.append(f"**Speed:** {_format_megabytes(speed)}/s")
+
+    if eta > 0:
+        lines.append(f"**ETA:** {int(eta)}s")
+
+    return "\n".join(lines)
+
+
+async def _safe_edit_status_message(message: Message, text: str) -> None:
+    """Safely edits a Telegram status message.
+
+    Args:
+        message: Message object to edit.
+        text: New markdown text.
+
+    Returns:
+        None
+    """
+    try:
+        await message.edit_text(text)
+    except FloodWait as err:
+        delay = float(err.value) if isinstance(err.value, (int, float, str)) else 1.0
+        await asyncio.sleep(delay)
+    except RPCError:
+        pass
 
 
 def _get_ytdl_state(client: Client) -> dict[str, YtdlSession]:
@@ -323,31 +430,145 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
     url = session.get("url")
     media_type = session.get("type")
     if not isinstance(url, str) or media_type not in {"audio", "video"}:
-        await query.edit_message_text("❌ Session data is invalid.")
+        await _safe_edit_status_message(query.message, "❌ Session data is invalid.")
         return
 
     is_audio = media_type == "audio"
+    logger.info(
+        "[%s] starting media download: type=%s format=%s",
+        short_id,
+        media_type,
+        format_id,
+    )
 
     if format_id == "best":
         format_id = "bestvideo+bestaudio/best" if not is_audio else "bestaudio/best"
 
-    await query.edit_message_text(f"⏳ **Downloading...**\n(Format ID: `{format_id}`)")
+    await _safe_edit_status_message(
+        query.message,
+        "🔎 **Resolving metadata...**\n"
+        f"**Format:** `{format_id}`",
+    )
+    logger.info("[%s] phase=resolving-metadata", short_id)
 
     file_path: str | None = None
-    try:
-        loop = asyncio.get_running_loop()
-        dl_info = await loop.run_in_executor(
-            None, download_video, url, format_id, is_audio
-        )
-        file_path = dl_info["file_path"]
+    progress_queue: asyncio.Queue[DownloadProgress] = asyncio.Queue()
+    status_state: DownloadStatusState = {
+        "status": "downloading",
+        "downloaded_bytes": 0.0,
+        "total_bytes": 0.0,
+        "total_bytes_estimate": 0.0,
+        "speed": 0.0,
+        "eta": 0.0,
+    }
 
-        await query.edit_message_text("📤 **Preparing upload...**")
+    loop = asyncio.get_running_loop()
+
+    def _enqueue_progress(progress: DownloadProgress) -> None:
+        loop.call_soon_threadsafe(progress_queue.put_nowait, progress)
+
+    try:
+        download_future = loop.run_in_executor(
+            None,
+            download_video,
+            url,
+            format_id,
+            is_audio,
+            _enqueue_progress,
+        )
+
+        last_ui_update = 0.0
+        last_terminal_update = 0.0
+        await _safe_edit_status_message(
+            query.message,
+            _build_download_status_text(format_id, status_state),
+        )
+        logger.info("[%s] phase=downloading", short_id)
+
+        while not download_future.done():
+            drained = False
+            while True:
+                try:
+                    update = progress_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+                drained = True
+                status_value = update.get("status")
+                if isinstance(status_value, str):
+                    status_state["status"] = status_value
+
+                downloaded = update.get("downloaded_bytes")
+                if isinstance(downloaded, (int, float)):
+                    status_state["downloaded_bytes"] = float(downloaded)
+
+                total = update.get("total_bytes")
+                if isinstance(total, (int, float)):
+                    status_state["total_bytes"] = float(total)
+
+                total_est = update.get("total_bytes_estimate")
+                if isinstance(total_est, (int, float)):
+                    status_state["total_bytes_estimate"] = float(total_est)
+
+                speed = update.get("speed")
+                if isinstance(speed, (int, float)):
+                    status_state["speed"] = float(speed)
+
+                eta = update.get("eta")
+                if isinstance(eta, (int, float)):
+                    status_state["eta"] = float(eta)
+
+            now = time.time()
+            if drained and now - last_ui_update >= STATUS_UPDATE_INTERVAL_SECONDS:
+                await _safe_edit_status_message(
+                    query.message,
+                    _build_download_status_text(format_id, status_state),
+                )
+                last_ui_update = now
+
+            if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
+                total_bytes = status_state.get("total_bytes") or status_state.get(
+                    "total_bytes_estimate",
+                    0.0,
+                )
+                downloaded_bytes = status_state.get("downloaded_bytes", 0.0)
+                progress_pct = (
+                    (downloaded_bytes * 100.0 / total_bytes)
+                    if total_bytes > 0
+                    else 0.0
+                )
+                logger.info(
+                    "[%s] phase=downloading progress=%.1f%% downloaded=%.2fMB",
+                    short_id,
+                    progress_pct,
+                    downloaded_bytes / (1024 * 1024),
+                )
+                last_terminal_update = now
+
+            await asyncio.sleep(0.2)
+
+        dl_info = cast(DownloadResult, await download_future)
+        await _safe_edit_status_message(
+            query.message,
+            "⚙️ **Processing media...**\n"
+            f"**Format:** `{format_id}`",
+        )
+        logger.info("[%s] phase=processing", short_id)
+
+        file_path = dl_info["file_path"]
+        resolved_file_path = file_path
+        if not resolved_file_path:
+            raise OSError("Download completed without a valid file path")
+
+        await _safe_edit_status_message(query.message, "📤 **Uploading...**")
+        logger.info("[%s] phase=uploading path=%s", short_id, file_path)
+
         state: UploadProgressState = {"last_update": time.time()}
 
         if is_audio:
             await client.send_audio(
                 chat_id=query.message.chat.id,
-                audio=file_path,
+                audio=resolved_file_path,
                 caption=f"🎵 **{dl_info['title']}**",
                 progress=upload_progress,
                 progress_args=(query.message, state),
@@ -355,17 +576,20 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
         else:
             await client.send_video(
                 chat_id=query.message.chat.id,
-                video=file_path,
+                video=resolved_file_path,
                 caption=f"🎥 **{dl_info['title']}**",
                 progress=upload_progress,
                 progress_args=(query.message, state),
             )
 
+        await _safe_edit_status_message(query.message, "✅ **Completed**")
+        logger.info("[%s] phase=completed", short_id)
+        await asyncio.sleep(2.0)
         await query.message.delete()
 
     except (DownloadError, OSError, RuntimeError, ValueError) as err:
         logger.error(f"ytdl error: {err}", exc_info=True)
-        await query.edit_message_text(f"❌ **An error occurred:**\n{err}")
+        await _safe_edit_status_message(query.message, f"❌ **An error occurred:**\n{err}")
 
     finally:
         if file_path and os.path.exists(file_path):

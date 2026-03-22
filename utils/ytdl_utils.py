@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 import os
-from typing import TypedDict
+from typing import Callable, TypedDict, cast
 
 import yt_dlp
 
@@ -31,6 +31,19 @@ class YdlOptions(TypedDict, total=False):
     outtmpl: str
     postprocessors: list[YdlAudioPostprocessor]
     extract_flat: str
+    progress_hooks: list[Callable[[dict[str, object]], None]]
+
+
+class DownloadProgress(TypedDict, total=False):
+    """Represents a progress event emitted by yt-dlp."""
+
+    status: str
+    downloaded_bytes: float
+    total_bytes: float
+    total_bytes_estimate: float
+    speed: float
+    eta: float
+    filename: str
 
 
 def fetch_formats(url: str) -> Mapping[str, object]:
@@ -56,13 +69,19 @@ def fetch_formats(url: str) -> Mapping[str, object]:
     raise ValueError("yt-dlp returned an unexpected metadata type")
 
 
-def download_video(url: str, format_id: str, is_audio: bool) -> DownloadResult:
+def download_video(
+    url: str,
+    format_id: str,
+    is_audio: bool,
+    progress_hook: Callable[[DownloadProgress], None] | None = None,
+) -> DownloadResult:
     """Downloads selected media and returns upload metadata.
 
     Args:
         url: Source media URL.
         format_id: yt-dlp format selector.
         is_audio: True for audio conversion workflow.
+        progress_hook: Optional callback receiving yt-dlp progress payloads.
 
     Returns:
         DownloadResult containing file path and title.
@@ -83,6 +102,12 @@ def download_video(url: str, format_id: str, is_audio: bool) -> DownloadResult:
                 "preferredquality": "192",
             },
         ]
+
+    if progress_hook is not None:
+        def _progress_hook(payload: dict[str, object]) -> None:
+            progress_hook(cast(DownloadProgress, payload))
+
+        options["progress_hooks"] = [_progress_hook]
 
     with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
         info = ydl.extract_info(url, download=True)
