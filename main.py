@@ -9,6 +9,7 @@ from types import FrameType
 
 from core.config import API_ID, API_HASH, BOT_TOKEN
 from pyrogram import Client
+from pyrogram.enums import ParseMode
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,6 +25,7 @@ app = Client(
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
     plugins=dict(root="plugins"),
+    parse_mode=ParseMode.MARKDOWN,
 )
 
 
