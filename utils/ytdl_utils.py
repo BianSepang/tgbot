@@ -2,9 +2,12 @@
 
 from collections.abc import Mapping
 import os
+from pathlib import Path
 from typing import Callable, TypedDict, cast
 
 import yt_dlp
+
+_DOWNLOADS_DIR = Path("downloads").resolve()
 
 
 class DownloadResult(TypedDict):
@@ -29,6 +32,7 @@ class YdlOptions(TypedDict, total=False):
     no_warnings: bool
     format: str
     outtmpl: str
+    restrictfilenames: bool
     postprocessors: list[YdlAudioPostprocessor]
     extract_flat: str
     progress_hooks: list[Callable[[dict[str, object]], None]]
@@ -88,7 +92,9 @@ def download_video(
     """
     options: YdlOptions = {
         "format": format_id,
-        "outtmpl": "downloads/%(title)s.%(ext)s",
+        # Use media ID (not title) to prevent path-traversal via crafted titles.
+        "outtmpl": "downloads/%(id)s.%(ext)s",
+        "restrictfilenames": True,
         "quiet": True,
         "no_warnings": True,
     }
@@ -114,9 +120,19 @@ def download_video(
         file_path = ydl.prepare_filename(info)
 
         if is_audio:
+            # After FFmpegExtractAudio the extension is always .mp3 regardless
+            # of the original container — resolve it explicitly.
             base_path = os.path.splitext(file_path)[0]
-            if os.path.exists(base_path + ".mp3"):
-                file_path = base_path + ".mp3"
+            mp3_path = base_path + ".mp3"
+            if os.path.exists(mp3_path):
+                file_path = mp3_path
+            else:
+                # Fallback: search for any audio file written by yt-dlp.
+                for ext in [".m4a", ".ogg", ".opus", ".webm"]:
+                    candidate = base_path + ext
+                    if os.path.exists(candidate):
+                        file_path = candidate
+                        break
         elif not os.path.exists(file_path):
             base_path = os.path.splitext(file_path)[0]
             for ext in [".mkv", ".mp4", ".webm"]:
@@ -124,8 +140,16 @@ def download_video(
                     file_path = base_path + ext
                     break
 
+        # Guard against path-traversal: ensure the resolved path stays inside
+        # the downloads directory.
+        resolved = Path(file_path).resolve()
+        if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
+            raise OSError(
+                f"Resolved file path escapes downloads directory: {resolved}"
+            )
+
         return {
-            "file_path": file_path,
+            "file_path": str(resolved),
             "title": str(info.get("title", "Unknown Media")),
         }
 

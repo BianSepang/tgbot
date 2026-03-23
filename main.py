@@ -43,7 +43,9 @@ def graceful_exit(signum: int, frame: FrameType | None) -> None:
     logger.info(f"Received signal {signum}. Shutting down gracefully...")
     try:
         loop = asyncio.get_running_loop()
-        loop.create_task(app.stop())
+        # Use run_coroutine_threadsafe: signal handlers may execute in a
+        # different context from the running event loop on some platforms.
+        asyncio.run_coroutine_threadsafe(app.stop(), loop)
     except RuntimeError:
         pass
 

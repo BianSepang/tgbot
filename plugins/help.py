@@ -52,7 +52,7 @@ async def help_command(client: Client, message: Message) -> None:
     await message.reply_text(text, reply_markup=get_categories_keyboard())
 
 
-@Client.on_callback_query(filters.regex(r"^help_cat_(.*)$"))  # pyright: ignore[reportArgumentType]
+@Client.on_callback_query(filters.regex(r"^help_cat_([\w ]+)$"))  # pyright: ignore[reportArgumentType]
 async def help_category_callback(client: Client, callback_query: CallbackQuery) -> None:
     """Handles category button presses in the help menu.
 

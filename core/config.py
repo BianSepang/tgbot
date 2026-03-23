@@ -39,3 +39,9 @@ ADMIN_IDS: list[int] = list(BOT_CONFIG_TYPED.get("admins", []))
 if not all([API_ID, API_HASH, BOT_TOKEN]):
     logger.error("API_ID, API_HASH, or BOT_TOKEN is missing in config.toml.")
     sys.exit(1)
+
+if not ADMIN_IDS:
+    logger.warning(
+        "No admin IDs configured in config.toml. "
+        "Admin commands will be inaccessible."
+    )

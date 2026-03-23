@@ -1,8 +1,10 @@
 """YouTube download and search command handlers."""
 
 import asyncio
+import ipaddress
 import logging
 import os
+import re
 import time
 import urllib.parse
 import uuid
@@ -38,6 +40,7 @@ class YtdlSession(TypedDict, total=False):
     timestamp: float
     type: Literal["audio", "video"]
     info: dict[str, object]
+    user_id: int
 
 
 class YtSearchSession(TypedDict):
@@ -45,6 +48,7 @@ class YtSearchSession(TypedDict):
 
     results: list[dict[str, object]]
     timestamp: float
+    user_id: int
 
 
 YTDL_STATE_ATTR = "_ytdl_state"
@@ -53,6 +57,8 @@ YTSEARCH_STATE_ATTR = "_ytsearch_state"
 logger = logging.getLogger(__name__)
 
 STATUS_UPDATE_INTERVAL_SECONDS = 5.0
+# Sessions older than this are silently evicted to prevent unbounded growth.
+SESSION_TTL_SECONDS = 3600.0
 
 os.makedirs("downloads", exist_ok=True)
 
@@ -177,7 +183,7 @@ async def _safe_edit_status_message(message: Message, text: str) -> None:
 
 
 def _get_ytdl_state(client: Client) -> dict[str, YtdlSession]:
-    """Returns per-client ytdl state storage.
+    """Returns per-client ytdl state storage, evicting entries older than TTL.
 
     Args:
         client: Active bot client instance.
@@ -189,11 +195,16 @@ def _get_ytdl_state(client: Client) -> dict[str, YtdlSession]:
     if not isinstance(state, dict):
         state = {}
         setattr(client, YTDL_STATE_ATTR, state)
-    return cast(dict[str, YtdlSession], state)
+    typed: dict[str, YtdlSession] = cast(dict[str, YtdlSession], state)
+    cutoff = time.time() - SESSION_TTL_SECONDS
+    stale = [k for k, v in typed.items() if v.get("timestamp", 0) < cutoff]
+    for k in stale:
+        del typed[k]
+    return typed
 
 
 def _get_ytsearch_state(client: Client) -> dict[str, YtSearchSession]:
-    """Returns per-client ytsearch state storage.
+    """Returns per-client ytsearch state storage, evicting entries older than TTL.
 
     Args:
         client: Active bot client instance.
@@ -205,7 +216,72 @@ def _get_ytsearch_state(client: Client) -> dict[str, YtSearchSession]:
     if not isinstance(state, dict):
         state = {}
         setattr(client, YTSEARCH_STATE_ATTR, state)
-    return cast(dict[str, YtSearchSession], state)
+    typed: dict[str, YtSearchSession] = cast(dict[str, YtSearchSession], state)
+    cutoff = time.time() - SESSION_TTL_SECONDS
+    stale = [k for k, v in typed.items() if v.get("timestamp", 0) < cutoff]
+    for k in stale:
+        del typed[k]
+    return typed
+
+
+# ---------------------------------------------------------------------------
+# Allowed yt-dlp format selector tokens (alphanumeric, +, /, -, .)
+# This allow-list prevents arbitrary shell-like strings from reaching yt-dlp.
+# ---------------------------------------------------------------------------
+_FORMAT_ID_RE = re.compile(r"^[a-zA-Z0-9_.+/\-]{1,64}$")
+
+# Allowed URL schemes for user-supplied URLs.
+_ALLOWED_SCHEMES = {"https", "http"}
+
+# Private / loopback address networks that must never be contacted (SSRF guard).
+_PRIVATE_NETS = [
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+]
+
+
+def _validate_url(url: str) -> bool:
+    """Returns True only for safe, public HTTP/HTTPS URLs.
+
+    Args:
+        url: URL string to validate.
+
+    Returns:
+        True if the URL scheme is http/https and the host is not a private or
+        loopback address.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in _ALLOWED_SCHEMES:
+        return False
+    hostname = parsed.hostname
+    if not hostname:
+        return False
+    # Reject bare IP literals that point to private/loopback ranges.
+    try:
+        addr = ipaddress.ip_address(hostname)
+        return not any(addr in net for net in _PRIVATE_NETS)
+    except ValueError:
+        # Hostname is a domain name — accepted (DNS resolution happens later).
+        return True
+
+
+def _validate_format_id(format_id: str) -> bool:
+    """Returns True only when format_id consists of allowed yt-dlp selector chars.
+
+    Args:
+        format_id: Format selector string from callback data.
+
+    Returns:
+        True if the format selector matches the safe allow-list pattern.
+    """
+    return bool(_FORMAT_ID_RE.match(format_id))
 
 
 register_command(
@@ -244,11 +320,22 @@ async def ytdl_command(client: Client, message: Message) -> None:
     is_url = bool(parsed.scheme and parsed.netloc)
 
     if is_url:
+        if not _validate_url(input_text):
+            await message.reply_text(
+                "❌ **Invalid URL.** Only public HTTP/HTTPS URLs are supported."
+            )
+            return
+        if not message.from_user:
+            await message.reply_text(
+                "❌ Unable to determine your user identity for this request."
+            )
+            return
         short_id = uuid.uuid4().hex[:8]
 
         ytdl_state[short_id] = {
             "url": input_text,
             "timestamp": time.time(),
+            "user_id": message.from_user.id,
         }
 
         keyboard = InlineKeyboardMarkup(
@@ -293,6 +380,7 @@ async def ytdl_command(client: Client, message: Message) -> None:
             ytsearch_state[short_id] = {
                 "results": entries,
                 "timestamp": time.time(),
+                "user_id": message.from_user.id if message.from_user else 0,
             }
 
             buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
@@ -340,9 +428,23 @@ async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> No
     ytdl_state = _get_ytdl_state(client)
     short_id = query.matches[0].group(1)
     media_type = cast(Literal["audio", "video"], query.matches[0].group(2))
-
-    if short_id not in ytdl_state:
+    # Ensure the callback has a valid user associated with it.
+    if not query.from_user:
         await query.answer("Session expired or invalid.", show_alert=True)
+        return
+
+    stored_user_id = ytdl_state[short_id].get("user_id")
+    if not isinstance(stored_user_id, int):
+        await query.answer("Session expired or invalid.", show_alert=True)
+        return
+
+    if stored_user_id != query.from_user.id:
+        await query.answer("Session expired or invalid.", show_alert=True)
+        return
+
+    caller_id = query.from_user.id if query.from_user else 0
+    if ytdl_state[short_id].get("user_id") != caller_id:
+        await query.answer("This session belongs to another user.", show_alert=True)
         return
 
     ytdl_state[short_id]["type"] = media_type
@@ -449,11 +551,20 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
     short_id = query.matches[0].group(1)
     format_id = query.matches[0].group(2)
 
+    if not _validate_format_id(format_id):
+        await query.answer("Invalid format selection.", show_alert=True)
+        return
+
     if short_id not in ytdl_state:
         await query.answer("Session expired or invalid.", show_alert=True)
         return
 
     session = ytdl_state[short_id]
+    caller_id = query.from_user.id if query.from_user else 0
+    if session.get("user_id") != caller_id:
+        await query.answer("This session belongs to another user.", show_alert=True)
+        return
+
     url = session.get("url")
     media_type = session.get("type")
     if not isinstance(url, str) or media_type not in {"audio", "video"}:
@@ -653,6 +764,11 @@ async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> Non
         return
 
     session = ytsearch_state[short_id]
+    caller_id = query.from_user.id if query.from_user else 0
+    if session.get("user_id") != caller_id:
+        await query.answer("This session belongs to another user.", show_alert=True)
+        return
+
     results = session.get("results", [])
 
     if index >= len(results):
@@ -666,14 +782,15 @@ async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> Non
     if video_url and not video_url.startswith("http"):
         video_url = f"https://www.youtube.com/watch?v={video_url}"
 
-    if not video_url:
-        await query.answer("Could not resolve video URL.", show_alert=True)
+    if not video_url or not _validate_url(video_url):
+        await query.answer("Could not resolve a valid video URL.", show_alert=True)
         return
 
     ytdl_short_id = uuid.uuid4().hex[:8]
     ytdl_state[ytdl_short_id] = {
         "url": video_url,
         "timestamp": time.time(),
+        "user_id": caller_id,
     }
 
     keyboard = InlineKeyboardMarkup(
@@ -732,6 +849,10 @@ async def handle_ytdl_cancel(client: Client, query: CallbackQuery) -> None:
     short_id = query.matches[0].group(1)
 
     if short_id in ytdl_state:
+        caller_id = query.from_user.id if query.from_user else 0
+        if ytdl_state[short_id].get("user_id") != caller_id:
+            await query.answer("This session belongs to another user.", show_alert=True)
+            return
         del ytdl_state[short_id]
 
     await query.answer("Cancelled")
