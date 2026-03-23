@@ -21,6 +21,7 @@ from pyrogram.types import (
 )
 from yt_dlp.utils import DownloadError
 
+from core.filters import enabled_filter
 from utils.download_upload import UploadProgressState
 from utils.download_upload import upload_progress
 from utils.help_registry import register_command
@@ -288,10 +289,12 @@ register_command(
     "Media",
     "ytdl",
     "Interactive video/audio downloader and search. Use /ytdl <URL or query>",
+    plugin="ytdl",
+    usage="<URL or search query>",
 )
 
 
-@Client.on_message(filters.command("ytdl"))  # pyright: ignore[reportArgumentType]
+@Client.on_message(filters.command("ytdl") & enabled_filter("ytdl", "ytdl"))  # pyright: ignore[reportArgumentType]
 async def ytdl_command(client: Client, message: Message) -> None:
     """Handles ytdl command for direct URLs and text search queries.
 

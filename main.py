@@ -10,6 +10,7 @@ from types import FrameType
 from core.config import API_ID, API_HASH, BOT_TOKEN
 from pyrogram import Client
 from pyrogram.enums import ParseMode
+from utils.state_db import init_db
 
 logging.basicConfig(
     level=logging.INFO,
@@ -64,6 +65,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, graceful_exit)
 
     logger.info("Bot is starting...")
+    init_db()
     try:
         app.run()
     except (OSError, RuntimeError) as err:

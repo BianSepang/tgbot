@@ -9,7 +9,9 @@ from pyrogram.types import (
     Message,
 )
 
+from core.filters import enabled_filter
 from utils.help_registry import HELP_REGISTRY, register_command
+from utils.state_db import is_command_enabled, is_plugin_enabled
 
 
 def get_categories_keyboard() -> InlineKeyboardMarkup:
@@ -26,10 +28,10 @@ def get_categories_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
-register_command("General", "help", "Shows this help menu.")
+register_command("General", "help", "Shows this help menu.", plugin="help")
 
 
-@Client.on_message(filters.command("help"))  # pyright: ignore[reportArgumentType]
+@Client.on_message(filters.command("help") & enabled_filter("help", "help"))  # pyright: ignore[reportArgumentType]
 async def help_command(client: Client, message: Message) -> None:
     """Sends help menu with available command categories.
 
@@ -73,7 +75,11 @@ async def help_category_callback(client: Client, callback_query: CallbackQuery) 
     commands = HELP_REGISTRY[category]
     text = f"**📂 Category: {category}**\n\n"
     for cmd_info in commands:
-        text += f"• `/{cmd_info['command']}` - {cmd_info['description']}\n"
+        cmd_disabled = not is_command_enabled(cmd_info["command"]) or not is_plugin_enabled(
+            cmd_info["plugin"]
+        )
+        disabled_tag = " [disabled]" if cmd_disabled else ""
+        text += f"• `/{cmd_info['command']}` - {cmd_info['description']}{disabled_tag}\n"
 
     back_button = InlineKeyboardMarkup(
         [[InlineKeyboardButton("⬅️ Back", callback_data="help_back")]],

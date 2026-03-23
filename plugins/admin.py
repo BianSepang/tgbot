@@ -11,7 +11,12 @@ from utils.help_registry import register_command
 
 logger = logging.getLogger(__name__)
 
-register_command("Admin", "shutdown", "[Admin] Stops the bot gracefully.")
+register_command(
+    "Admin",
+    "shutdown",
+    "[Admin] Stops the bot gracefully.",
+    plugin="admin",
+)
 
 
 @Client.on_message(filters.command("shutdown") & admin_filter)  # pyright: ignore[reportArgumentType]
@@ -31,7 +36,12 @@ async def shutdown_command(client: Client, message: Message) -> None:
     os.kill(os.getpid(), signal.SIGTERM)
 
 
-register_command("Admin", "restart", "[Admin] Restarts the bot.")
+register_command(
+    "Admin",
+    "restart",
+    "[Admin] Restarts the bot.",
+    plugin="admin",
+)
 
 
 @Client.on_message(filters.command("restart") & admin_filter)  # pyright: ignore[reportArgumentType]

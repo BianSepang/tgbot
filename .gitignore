@@ -72,6 +72,7 @@ venv.bak/
 
 # Config file
 config.toml
+bot_state.db
 
 # Telegram session files
 *.session
