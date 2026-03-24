@@ -92,20 +92,28 @@ name = "tgbot"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "pyright" },
     { name = "pyrofork" },
-    { name = "ruff" },
     { name = "tgcrypto" },
     { name = "yt-dlp" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "pyright" },
+    { name = "ruff" },
+]
+
 [package.metadata]
 requires-dist = [
-    { name = "pyright", specifier = ">=1.1.408" },
     { name = "pyrofork", specifier = ">=2.3.69" },
-    { name = "ruff", specifier = ">=0.15.7" },
     { name = "tgcrypto", specifier = ">=1.2.5" },
     { name = "yt-dlp", specifier = ">=2026.3.13" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pyright", specifier = ">=1.1.408" },
+    { name = "ruff", specifier = ">=0.15.7" },
 ]
 
 [[package]]

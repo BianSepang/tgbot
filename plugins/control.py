@@ -1,29 +1,24 @@
 """Admin-only commands for enabling and disabling commands and plugins."""
 
 import logging
-from collections.abc import Awaitable, Callable
 
 from pyrogram import Client
-from pyrogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
+from pyrogram.types import CallbackQuery, Message
 
 from core.filters import admin_filter
 from core.handler import command, on_callback_query
+from utils.control_helpers import (
+    ambiguous_keyboard,
+    apply_disable_command,
+    apply_disable_plugin,
+    apply_enable_command,
+    apply_enable_plugin,
+)
 from utils.help_registry import COMMAND_PLUGIN_MAP, PLUGIN_COMMANDS_MAP
 from utils.state_db import (
     PROTECTED_COMMANDS,
-    disable_command,
-    disable_plugin,
-    enable_command,
-    enable_plugin,
     get_all_disabled_commands,
     get_all_disabled_plugins,
-    is_command_enabled,
-    is_plugin_enabled,
 )
 
 logger = logging.getLogger(__name__)
@@ -33,112 +28,6 @@ logger = logging.getLogger(__name__)
 #   scope  : "cmd" | "plug"
 #   target : lowercase plugin/command name
 _DISAMBIGUATE_PATTERN = r"^ctrl_(dis|en)_(cmd|plug)_([a-z][a-z0-9_]*)$"
-
-_ReplyFunc = Callable[[str], Awaitable[None]]
-
-
-def _ambiguous_keyboard(action: str, target: str) -> InlineKeyboardMarkup:
-    """Builds a two-button inline keyboard for disambiguating command vs plugin.
-
-    Args:
-        action: ``"dis"`` for disable or ``"en"`` for enable.
-        target: The name shared by both a command and a plugin.
-
-    Returns:
-        Inline keyboard with a 'command' button and a 'plugin' button.
-    """
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    f"/{target} (command)",
-                    callback_data=f"ctrl_{action}_cmd_{target}",
-                ),
-                InlineKeyboardButton(
-                    f"{target} (plugin)",
-                    callback_data=f"ctrl_{action}_plug_{target}",
-                ),
-            ],
-        ],
-    )
-
-
-async def _apply_disable_command(target: str, reply: _ReplyFunc) -> None:
-    """Applies the disable-command operation and reports the result.
-
-    Args:
-        target: Command name without the slash prefix.
-        reply: Async callable that sends a Markdown response string.
-
-    Returns:
-        None
-    """
-    if target in PROTECTED_COMMANDS:
-        await reply(f"❌ `/{target}` is a protected command and cannot be disabled.")
-        return
-    if not is_command_enabled(target):
-        await reply(f"ℹ️ Command `/{target}` is already disabled.")
-        return
-    disable_command(target)
-    await reply(f"✅ Command `/{target}` has been disabled.")
-
-
-async def _apply_disable_plugin(target: str, reply: _ReplyFunc) -> None:
-    """Applies the disable-plugin operation and reports the result.
-
-    Args:
-        target: Plugin key (e.g. ``"ytdl"``).
-        reply: Async callable that sends a Markdown response string.
-
-    Returns:
-        None
-    """
-    plugin_cmds = PLUGIN_COMMANDS_MAP.get(target, [])
-    is_protected_plugin = bool(plugin_cmds) and all(
-        cmd in PROTECTED_COMMANDS for cmd in plugin_cmds
-    )
-    if is_protected_plugin:
-        await reply(f"❌ Plugin `{target}` is fully protected and cannot be disabled.")
-        return
-    if not is_plugin_enabled(target):
-        await reply(f"ℹ️ Plugin `{target}` is already disabled.")
-        return
-    disable_plugin(target)
-    await reply(f"✅ Plugin `{target}` has been disabled.")
-
-
-async def _apply_enable_command(target: str, reply: _ReplyFunc) -> None:
-    """Applies the enable-command operation and reports the result.
-
-    Args:
-        target: Command name without the slash prefix.
-        reply: Async callable that sends a Markdown response string.
-
-    Returns:
-        None
-    """
-    if is_command_enabled(target):
-        await reply(f"ℹ️ Command `/{target}` is already enabled.")
-        return
-    enable_command(target)
-    await reply(f"✅ Command `/{target}` has been enabled.")
-
-
-async def _apply_enable_plugin(target: str, reply: _ReplyFunc) -> None:
-    """Applies the enable-plugin operation and reports the result.
-
-    Args:
-        target: Plugin key (e.g. ``"ytdl"``).
-        reply: Async callable that sends a Markdown response string.
-
-    Returns:
-        None
-    """
-    if is_plugin_enabled(target):
-        await reply(f"ℹ️ Plugin `{target}` is already enabled.")
-        return
-    enable_plugin(target)
-    await reply(f"✅ Plugin `{target}` has been enabled.")
 
 
 @command(
@@ -176,7 +65,7 @@ async def disable_handler(client: Client, message: Message) -> None:
         await message.reply_text(
             f"⚠️ `{target}` matches both a command and a plugin.\n"
             "Which do you want to disable?",
-            reply_markup=_ambiguous_keyboard("dis", target),
+            reply_markup=ambiguous_keyboard("dis", target),
         )
         return
 
@@ -184,14 +73,14 @@ async def disable_handler(client: Client, message: Message) -> None:
         async def _reply_cmd(text: str) -> None:
             await message.reply_text(text)
 
-        await _apply_disable_command(target, _reply_cmd)
+        await apply_disable_command(target, _reply_cmd)
         return
 
     if in_plug:
         async def _reply_plug(text: str) -> None:
             await message.reply_text(text)
 
-        await _apply_disable_plugin(target, _reply_plug)
+        await apply_disable_plugin(target, _reply_plug)
         return
 
     await message.reply_text(f"❌ Unknown command or plugin: `{target}`")
@@ -232,7 +121,7 @@ async def enable_handler(client: Client, message: Message) -> None:
         await message.reply_text(
             f"⚠️ `{target}` matches both a command and a plugin.\n"
             "Which do you want to enable?",
-            reply_markup=_ambiguous_keyboard("en", target),
+            reply_markup=ambiguous_keyboard("en", target),
         )
         return
 
@@ -240,14 +129,14 @@ async def enable_handler(client: Client, message: Message) -> None:
         async def _reply_cmd(text: str) -> None:
             await message.reply_text(text)
 
-        await _apply_enable_command(target, _reply_cmd)
+        await apply_enable_command(target, _reply_cmd)
         return
 
     if in_plug:
         async def _reply_plug(text: str) -> None:
             await message.reply_text(text)
 
-        await _apply_enable_plugin(target, _reply_plug)
+        await apply_enable_plugin(target, _reply_plug)
         return
 
     await message.reply_text(f"❌ Unknown command or plugin: `{target}`")
@@ -288,13 +177,13 @@ async def ctrl_disambiguate_callback(client: Client, query: CallbackQuery) -> No
 
     match (action, scope):
         case ("dis", "cmd"):
-            await _apply_disable_command(target, _reply)
+            await apply_disable_command(target, _reply)
         case ("dis", "plug"):
-            await _apply_disable_plugin(target, _reply)
+            await apply_disable_plugin(target, _reply)
         case ("en", "cmd"):
-            await _apply_enable_command(target, _reply)
+            await apply_enable_command(target, _reply)
         case ("en", "plug"):
-            await _apply_enable_plugin(target, _reply)
+            await apply_enable_plugin(target, _reply)
         case _:
             logger.warning(
                 "ctrl_disambiguate_callback: unhandled action=%r scope=%r",
