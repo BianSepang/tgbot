@@ -2,17 +2,13 @@
 
 import time
 
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.types import Message
 
-from core.filters import enabled_filter
-from utils.help_registry import register_command
+from core.handler import command
 
 
-register_command("General", "start", "Greets the user.", plugin="general")
-
-
-@Client.on_message(filters.command("start") & enabled_filter("start", "general"))  # pyright: ignore[reportArgumentType]
+@command("start", category="General", description="Greets the user.", plugin="general")
 async def start_command(client: Client, message: Message) -> None:
     """Greets the user.
 
@@ -29,15 +25,12 @@ async def start_command(client: Client, message: Message) -> None:
     await message.reply_text(text)
 
 
-register_command(
-    "General",
+@command(
     "ping",
-    "Replies with the current bot ping/latency.",
+    category="General",
+    description="Replies with the current bot ping/latency.",
     plugin="general",
 )
-
-
-@Client.on_message(filters.command("ping") & enabled_filter("ping", "general"))  # pyright: ignore[reportArgumentType]
 async def ping_command(client: Client, message: Message) -> None:
     """Replies with current bot latency in milliseconds.
 

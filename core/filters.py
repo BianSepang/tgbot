@@ -1,24 +1,29 @@
 """Custom reusable message filters for bot handlers."""
 
+import asyncio
+
 from core.config import ADMIN_IDS
 from pyrogram import filters
 from pyrogram.filters import Filter
-from pyrogram.types import Message
+from pyrogram.types import CallbackQuery, Message
 
 
 # Custom admin filter
-async def admin_filter_func(_, __, message: Message) -> bool:
-    """Checks whether the incoming message is from an admin user.
+async def admin_filter_func(_, __, update: Message | CallbackQuery) -> bool:
+    """Checks whether the incoming update is from an admin user.
+
+    Accepts both ``Message`` and ``CallbackQuery`` objects so that the same
+    filter can guard both command handlers and callback query handlers.
 
     Args:
         _: Internal client instance provided by Pyrogram.
         __: Internal update object provided by Pyrogram.
-        message: Incoming message to validate.
+        update: Incoming message or callback query to validate.
 
     Returns:
         True when sender is an admin, otherwise False.
     """
-    return message.from_user is not None and message.from_user.id in ADMIN_IDS
+    return update.from_user is not None and update.from_user.id in ADMIN_IDS
 
 
 admin_filter = filters.create(admin_filter_func)
@@ -41,6 +46,10 @@ def enabled_filter(command: str, plugin: str) -> Filter:
     async def _enabled_check(_: object, __: object, ___: object) -> bool:
         from utils.state_db import is_command_enabled, is_plugin_enabled
 
-        return is_command_enabled(command) and is_plugin_enabled(plugin)
+        # Offload blocking SQLite reads to a thread-pool worker so the
+        # asyncio event loop is never stalled by I/O on every message.
+        return await asyncio.to_thread(
+            lambda: is_command_enabled(command) and is_plugin_enabled(plugin)
+        )
 
     return filters.create(_enabled_check)  # type: ignore[return-value]

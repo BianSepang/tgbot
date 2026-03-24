@@ -4,22 +4,21 @@ import logging
 import os
 import signal
 
-from core.filters import admin_filter
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.types import Message
-from utils.help_registry import register_command
+
+from core.filters import admin_filter
+from core.handler import command
 
 logger = logging.getLogger(__name__)
 
-register_command(
-    "Admin",
+@command(
     "shutdown",
-    "[Admin] Stops the bot gracefully.",
+    category="Admin",
+    description="[Admin] Stops the bot gracefully.",
     plugin="admin",
+    extra_filters=admin_filter,
 )
-
-
-@Client.on_message(filters.command("shutdown") & admin_filter)  # pyright: ignore[reportArgumentType]
 async def shutdown_command(client: Client, message: Message) -> None:
     """Stops the bot process gracefully.
 
@@ -36,15 +35,13 @@ async def shutdown_command(client: Client, message: Message) -> None:
     os.kill(os.getpid(), signal.SIGTERM)
 
 
-register_command(
-    "Admin",
+@command(
     "restart",
-    "[Admin] Restarts the bot.",
+    category="Admin",
+    description="[Admin] Restarts the bot.",
     plugin="admin",
+    extra_filters=admin_filter,
 )
-
-
-@Client.on_message(filters.command("restart") & admin_filter)  # pyright: ignore[reportArgumentType]
 async def restart_command(client: Client, message: Message) -> None:
     """Restarts the bot process.
 

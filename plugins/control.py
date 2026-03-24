@@ -1,12 +1,19 @@
 """Admin-only commands for enabling and disabling commands and plugins."""
 
 import logging
+from collections.abc import Awaitable, Callable
 
-from pyrogram import Client, filters
-from pyrogram.types import Message
+from pyrogram import Client
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
-from core.filters import admin_filter, enabled_filter
-from utils.help_registry import COMMAND_PLUGIN_MAP, PLUGIN_COMMANDS_MAP, register_command
+from core.filters import admin_filter
+from core.handler import command, on_callback_query
+from utils.help_registry import COMMAND_PLUGIN_MAP, PLUGIN_COMMANDS_MAP
 from utils.state_db import (
     PROTECTED_COMMANDS,
     disable_command,
@@ -21,37 +28,132 @@ from utils.state_db import (
 
 logger = logging.getLogger(__name__)
 
-register_command(
-    "Admin",
+# Callback data format: ctrl_{action}_{scope}_{target}
+#   action : "dis" | "en"
+#   scope  : "cmd" | "plug"
+#   target : lowercase plugin/command name
+_DISAMBIGUATE_PATTERN = r"^ctrl_(dis|en)_(cmd|plug)_([a-z][a-z0-9_]*)$"
+
+_ReplyFunc = Callable[[str], Awaitable[None]]
+
+
+def _ambiguous_keyboard(action: str, target: str) -> InlineKeyboardMarkup:
+    """Builds a two-button inline keyboard for disambiguating command vs plugin.
+
+    Args:
+        action: ``"dis"`` for disable or ``"en"`` for enable.
+        target: The name shared by both a command and a plugin.
+
+    Returns:
+        Inline keyboard with a 'command' button and a 'plugin' button.
+    """
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"/{target} (command)",
+                    callback_data=f"ctrl_{action}_cmd_{target}",
+                ),
+                InlineKeyboardButton(
+                    f"{target} (plugin)",
+                    callback_data=f"ctrl_{action}_plug_{target}",
+                ),
+            ],
+        ],
+    )
+
+
+async def _apply_disable_command(target: str, reply: _ReplyFunc) -> None:
+    """Applies the disable-command operation and reports the result.
+
+    Args:
+        target: Command name without the slash prefix.
+        reply: Async callable that sends a Markdown response string.
+
+    Returns:
+        None
+    """
+    if target in PROTECTED_COMMANDS:
+        await reply(f"❌ `/{target}` is a protected command and cannot be disabled.")
+        return
+    if not is_command_enabled(target):
+        await reply(f"ℹ️ Command `/{target}` is already disabled.")
+        return
+    disable_command(target)
+    await reply(f"✅ Command `/{target}` has been disabled.")
+
+
+async def _apply_disable_plugin(target: str, reply: _ReplyFunc) -> None:
+    """Applies the disable-plugin operation and reports the result.
+
+    Args:
+        target: Plugin key (e.g. ``"ytdl"``).
+        reply: Async callable that sends a Markdown response string.
+
+    Returns:
+        None
+    """
+    plugin_cmds = PLUGIN_COMMANDS_MAP.get(target, [])
+    is_protected_plugin = bool(plugin_cmds) and all(
+        cmd in PROTECTED_COMMANDS for cmd in plugin_cmds
+    )
+    if is_protected_plugin:
+        await reply(f"❌ Plugin `{target}` is fully protected and cannot be disabled.")
+        return
+    if not is_plugin_enabled(target):
+        await reply(f"ℹ️ Plugin `{target}` is already disabled.")
+        return
+    disable_plugin(target)
+    await reply(f"✅ Plugin `{target}` has been disabled.")
+
+
+async def _apply_enable_command(target: str, reply: _ReplyFunc) -> None:
+    """Applies the enable-command operation and reports the result.
+
+    Args:
+        target: Command name without the slash prefix.
+        reply: Async callable that sends a Markdown response string.
+
+    Returns:
+        None
+    """
+    if is_command_enabled(target):
+        await reply(f"ℹ️ Command `/{target}` is already enabled.")
+        return
+    enable_command(target)
+    await reply(f"✅ Command `/{target}` has been enabled.")
+
+
+async def _apply_enable_plugin(target: str, reply: _ReplyFunc) -> None:
+    """Applies the enable-plugin operation and reports the result.
+
+    Args:
+        target: Plugin key (e.g. ``"ytdl"``).
+        reply: Async callable that sends a Markdown response string.
+
+    Returns:
+        None
+    """
+    if is_plugin_enabled(target):
+        await reply(f"ℹ️ Plugin `{target}` is already enabled.")
+        return
+    enable_plugin(target)
+    await reply(f"✅ Plugin `{target}` has been enabled.")
+
+
+@command(
     "disable",
-    "[Admin] Disables a command or plugin globally.",
+    category="Admin",
+    description="[Admin] Disables a command or plugin globally.",
     plugin="control",
     usage="<command|plugin>",
-)
-
-register_command(
-    "Admin",
-    "enable",
-    "[Admin] Re-enables a disabled command or plugin.",
-    plugin="control",
-    usage="<command|plugin>",
-)
-
-register_command(
-    "Admin",
-    "plugins",
-    "[Admin] Lists all plugins and their enabled/disabled status.",
-    plugin="control",
-)
-
-
-@Client.on_message(  # pyright: ignore[reportArgumentType]
-    filters.command("disable") & admin_filter & enabled_filter("disable", "control")
+    extra_filters=admin_filter,
 )
 async def disable_handler(client: Client, message: Message) -> None:
     """Disables a command or plugin globally.
 
-    Prints an error if the target is protected, unknown, or already disabled.
+    When the given name matches both a command and a plugin, an inline keyboard
+    is shown to let the admin choose which to disable.
 
     Args:
         client: Active bot client.
@@ -67,49 +169,47 @@ async def disable_handler(client: Client, message: Message) -> None:
         return
 
     target = args[1].lower()
+    in_cmd = target in COMMAND_PLUGIN_MAP
+    in_plug = target in PLUGIN_COMMANDS_MAP
 
-    if target in COMMAND_PLUGIN_MAP:
-        # Resolve as a command.
-        if target in PROTECTED_COMMANDS:
-            await message.reply_text(
-                f"❌ `/{target}` is a protected command and cannot be disabled."
-            )
-            return
-        if not is_command_enabled(target):
-            await message.reply_text(f"ℹ️ Command `/{target}` is already disabled.")
-            return
-        disable_command(target)
-        await message.reply_text(f"✅ Command `/{target}` has been disabled.")
+    if in_cmd and in_plug:
+        await message.reply_text(
+            f"⚠️ `{target}` matches both a command and a plugin.\n"
+            "Which do you want to disable?",
+            reply_markup=_ambiguous_keyboard("dis", target),
+        )
         return
 
-    if target in PLUGIN_COMMANDS_MAP:
-        # Resolve as a plugin.
-        plugin_cmds = PLUGIN_COMMANDS_MAP[target]
-        is_protected_plugin = bool(plugin_cmds) and all(
-            cmd in PROTECTED_COMMANDS for cmd in plugin_cmds
-        )
-        if is_protected_plugin:
-            await message.reply_text(
-                f"❌ Plugin `{target}` is fully protected and cannot be disabled."
-            )
-            return
-        if not is_plugin_enabled(target):
-            await message.reply_text(f"ℹ️ Plugin `{target}` is already disabled.")
-            return
-        disable_plugin(target)
-        await message.reply_text(f"✅ Plugin `{target}` has been disabled.")
+    if in_cmd:
+        async def _reply_cmd(text: str) -> None:
+            await message.reply_text(text)
+
+        await _apply_disable_command(target, _reply_cmd)
+        return
+
+    if in_plug:
+        async def _reply_plug(text: str) -> None:
+            await message.reply_text(text)
+
+        await _apply_disable_plugin(target, _reply_plug)
         return
 
     await message.reply_text(f"❌ Unknown command or plugin: `{target}`")
 
 
-@Client.on_message(  # pyright: ignore[reportArgumentType]
-    filters.command("enable") & admin_filter & enabled_filter("enable", "control")
+@command(
+    "enable",
+    category="Admin",
+    description="[Admin] Re-enables a disabled command or plugin.",
+    plugin="control",
+    usage="<command|plugin>",
+    extra_filters=admin_filter,
 )
 async def enable_handler(client: Client, message: Message) -> None:
     """Re-enables a previously disabled command or plugin.
 
-    Reports if the target is already enabled or unknown.
+    When the given name matches both a command and a plugin, an inline keyboard
+    is shown to let the admin choose which to enable.
 
     Args:
         client: Active bot client.
@@ -125,28 +225,92 @@ async def enable_handler(client: Client, message: Message) -> None:
         return
 
     target = args[1].lower()
+    in_cmd = target in COMMAND_PLUGIN_MAP
+    in_plug = target in PLUGIN_COMMANDS_MAP
 
-    if target in COMMAND_PLUGIN_MAP:
-        if is_command_enabled(target):
-            await message.reply_text(f"ℹ️ Command `/{target}` is already enabled.")
-            return
-        enable_command(target)
-        await message.reply_text(f"✅ Command `/{target}` has been enabled.")
+    if in_cmd and in_plug:
+        await message.reply_text(
+            f"⚠️ `{target}` matches both a command and a plugin.\n"
+            "Which do you want to enable?",
+            reply_markup=_ambiguous_keyboard("en", target),
+        )
         return
 
-    if target in PLUGIN_COMMANDS_MAP:
-        if is_plugin_enabled(target):
-            await message.reply_text(f"ℹ️ Plugin `{target}` is already enabled.")
-            return
-        enable_plugin(target)
-        await message.reply_text(f"✅ Plugin `{target}` has been enabled.")
+    if in_cmd:
+        async def _reply_cmd(text: str) -> None:
+            await message.reply_text(text)
+
+        await _apply_enable_command(target, _reply_cmd)
+        return
+
+    if in_plug:
+        async def _reply_plug(text: str) -> None:
+            await message.reply_text(text)
+
+        await _apply_enable_plugin(target, _reply_plug)
         return
 
     await message.reply_text(f"❌ Unknown command or plugin: `{target}`")
 
 
-@Client.on_message(  # pyright: ignore[reportArgumentType]
-    filters.command("plugins") & admin_filter & enabled_filter("plugins", "control")
+@on_callback_query(_DISAMBIGUATE_PATTERN, extra_filters=admin_filter)
+async def ctrl_disambiguate_callback(client: Client, query: CallbackQuery) -> None:
+    """Handles disambiguation button presses for /disable and /enable.
+
+    Reads the action (dis|en) and scope (cmd|plug) from the callback data,
+    then delegates to the appropriate apply helper.
+
+    Args:
+        client: Active bot client.
+        query: Callback query from the disambiguation keyboard.
+
+    Returns:
+        None
+    """
+    del client
+    action = query.matches[0].group(1)
+    scope = query.matches[0].group(2)
+    target = query.matches[0].group(3)
+
+    # Mirror the existence checks from disable_handler / enable_handler so
+    # a crafted callback payload cannot insert ghost rows into the DB.
+    if scope == "cmd" and target not in COMMAND_PLUGIN_MAP:
+        await query.answer()
+        await query.edit_message_text(f"❌ Unknown command: `/{target}`")
+        return
+    if scope == "plug" and target not in PLUGIN_COMMANDS_MAP:
+        await query.answer()
+        await query.edit_message_text(f"❌ Unknown plugin: `{target}`")
+        return
+
+    async def _reply(text: str) -> None:
+        await query.edit_message_text(text)
+
+    match (action, scope):
+        case ("dis", "cmd"):
+            await _apply_disable_command(target, _reply)
+        case ("dis", "plug"):
+            await _apply_disable_plugin(target, _reply)
+        case ("en", "cmd"):
+            await _apply_enable_command(target, _reply)
+        case ("en", "plug"):
+            await _apply_enable_plugin(target, _reply)
+        case _:
+            logger.warning(
+                "ctrl_disambiguate_callback: unhandled action=%r scope=%r",
+                action,
+                scope,
+            )
+
+    await query.answer()
+
+
+@command(
+    "plugins",
+    category="Admin",
+    description="[Admin] Lists all plugins and their enabled/disabled status.",
+    plugin="control",
+    extra_filters=admin_filter,
 )
 async def plugins_status_command(client: Client, message: Message) -> None:
     """Lists all registered plugins with per-command enabled/disabled status.

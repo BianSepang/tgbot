@@ -10,7 +10,7 @@ import urllib.parse
 import uuid
 from typing import Literal, TypedDict, cast
 
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.errors import FloodWait, RPCError
 from pyrogram.types import (
     CallbackQuery,
@@ -21,10 +21,9 @@ from pyrogram.types import (
 )
 from yt_dlp.utils import DownloadError
 
-from core.filters import enabled_filter
+from core.handler import command, on_callback_query
 from utils.download_upload import UploadProgressState
 from utils.download_upload import upload_progress
-from utils.help_registry import register_command
 from utils.ytdl_utils import (
     DownloadResult,
     DownloadProgress,
@@ -285,16 +284,71 @@ def _validate_format_id(format_id: str) -> bool:
     return bool(_FORMAT_ID_RE.match(format_id))
 
 
-register_command(
-    "Media",
+def _normalize_vcodec(codec: str) -> str:
+    """Maps a raw yt-dlp vcodec string to a short human-readable display name.
+
+    Matching is prefix-based and case-insensitive. Unknown codecs are returned
+    unchanged so the user still sees something meaningful.
+
+    Args:
+        codec: Raw vcodec string from yt-dlp format metadata.
+
+    Returns:
+        Short display name (e.g. "H.264", "VP9") or the original string.
+    """
+    lower = codec.lower()
+    if lower.startswith(("avc1", "avc", "h264")):
+        return "H.264"
+    if lower.startswith(("hvc1", "hvc", "hevc", "hev", "h265")):
+        return "H.265"
+    if lower.startswith(("vp09", "vp9")):
+        return "VP9"
+    if lower.startswith(("vp08", "vp8")):
+        return "VP8"
+    if lower.startswith(("av01", "av1")):
+        return "AV1"
+    if lower.startswith("mp4v"):
+        return "MPEG-4"
+    return codec
+
+
+def _normalize_acodec(codec: str) -> str:
+    """Maps a raw yt-dlp acodec string to a short human-readable display name.
+
+    Matching is prefix-based and case-insensitive. Unknown codecs are returned
+    unchanged.
+
+    Args:
+        codec: Raw acodec string from yt-dlp format metadata.
+
+    Returns:
+        Short display name (e.g. "AAC", "opus") or the original string.
+    """
+    lower = codec.lower()
+    if lower.startswith(("mp4a", "aac")):
+        return "AAC"
+    if lower.startswith("opus"):
+        return "opus"
+    if lower.startswith("vorbis"):
+        return "vorbis"
+    if lower.startswith("mp3"):
+        return "MP3"
+    if lower.startswith(("ac-3", "ac3")):
+        return "AC-3"
+    if lower.startswith(("ec-3", "ec3")):
+        return "E-AC-3"
+    if lower.startswith("flac"):
+        return "FLAC"
+    return codec
+
+
+@command(
     "ytdl",
-    "Interactive video/audio downloader and search. Use /ytdl <URL or query>",
+    category="Media",
+    description="Interactive video/audio downloader and search. Use /ytdl <URL or query>",
     plugin="ytdl",
     usage="<URL or search query>",
 )
-
-
-@Client.on_message(filters.command("ytdl") & enabled_filter("ytdl", "ytdl"))  # pyright: ignore[reportArgumentType]
 async def ytdl_command(client: Client, message: Message) -> None:
     """Handles ytdl command for direct URLs and text search queries.
 
@@ -415,9 +469,7 @@ async def ytdl_command(client: Client, message: Message) -> None:
             )
 
 
-@Client.on_callback_query(  # pyright: ignore[reportArgumentType]
-    filters.regex(r"^ytdl_type_([a-f0-9]{8})_(audio|video)$"),  # pyright: ignore[reportArgumentType]
-)
+@on_callback_query(r"^ytdl_type_([a-f0-9]{8})_(audio|video)$")
 async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> None:
     """Handles media type selection before format selection.
 
@@ -473,17 +525,43 @@ async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> No
                     formats.append(item)
 
         if media_type == "video":
-            resolutions: dict[int, str] = {}
+            # Deduplicate by (height, normalised_vcodec), keeping highest vbr.
+            best_video: dict[tuple[int, str], dict[str, object]] = {}
             for fmt in formats:
-                vcodec = fmt.get("vcodec")
+                raw_vcodec = fmt.get("vcodec")
                 height = fmt.get("height")
-                format_value = fmt.get("format_id")
-                if vcodec == "none" or not isinstance(height, int):
+                if not isinstance(raw_vcodec, str) or raw_vcodec == "none":
                     continue
-                if height in [1080, 720, 480, 360] and isinstance(format_value, str):
-                    resolutions[height] = format_value
+                if not isinstance(height, int) or height <= 0:
+                    continue
+                norm = _normalize_vcodec(raw_vcodec)
+                key = (height, norm)
+                vbr_raw = fmt.get("vbr")
+                vbr = float(vbr_raw) if isinstance(vbr_raw, (int, float)) else 0.0
+                existing = best_video.get(key)
+                if existing is None:
+                    best_video[key] = fmt
+                else:
+                    existing_vbr_raw = existing.get("vbr")
+                    existing_vbr = (
+                        float(existing_vbr_raw)
+                        if isinstance(existing_vbr_raw, (int, float))
+                        else 0.0
+                    )
+                    if vbr > existing_vbr:
+                        best_video[key] = fmt
 
-            if not resolutions:
+            # Sort descending by (height, vbr), cap at 8.
+            sorted_video = sorted(
+                best_video.values(),
+                key=lambda f: (
+                    int(h) if isinstance(h := f.get("height"), int) else 0,
+                    float(v) if isinstance(v := f.get("vbr"), (int, float)) else 0.0,
+                ),
+                reverse=True,
+            )[:8]
+
+            if not sorted_video:
                 buttons.append(
                     [
                         InlineKeyboardButton(
@@ -493,26 +571,97 @@ async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> No
                     ],
                 )
             else:
-                for h in sorted(resolutions.keys(), reverse=True):
-                    fid = f"{resolutions[h]}+bestaudio"
+                for fmt in sorted_video:
+                    format_id_val = fmt.get("format_id")
+                    if not isinstance(format_id_val, str):
+                        continue
+                    height_val = fmt["height"]
+                    raw_vc = fmt.get("vcodec", "")
+                    norm_vc = _normalize_vcodec(str(raw_vc)) if raw_vc else ""
+                    ext_val = fmt.get("ext")
+                    vbr_val = fmt.get("vbr")
+
+                    label = f"🎬 {height_val}p"
+                    if norm_vc and norm_vc != "none":
+                        label += f" • {norm_vc}"
+                    if isinstance(ext_val, str) and ext_val:
+                        label += f" • {ext_val}"
+                    if isinstance(vbr_val, (int, float)) and vbr_val > 0:
+                        label += f" • {float(vbr_val):.1f} Mbps"
+
+                    fid = f"{format_id_val}+bestaudio"
                     buttons.append(
                         [
                             InlineKeyboardButton(
-                                f"🎬 {h}p",
+                                label,
                                 callback_data=f"ytdl_dl_{short_id}_{fid}",
                             ),
                         ],
                     )
 
         else:
-            buttons.append(
-                [
-                    InlineKeyboardButton(
-                        "🎵 High Quality (MP3)",
-                        callback_data=f"ytdl_dl_{short_id}_bestaudio",
-                    ),
-                ],
+            # Collect audio-only formats, deduplicate by (normalised_acodec, abr).
+            seen_audio: set[tuple[str, int]] = set()
+            audio_formats: list[dict[str, object]] = []
+            for fmt in formats:
+                raw_acodec = fmt.get("acodec")
+                raw_vcodec = fmt.get("vcodec")
+                if not isinstance(raw_acodec, str) or raw_acodec == "none":
+                    continue
+                if not isinstance(raw_vcodec, str) or raw_vcodec != "none":
+                    continue
+                abr_raw = fmt.get("abr")
+                abr_int = int(abr_raw) if isinstance(abr_raw, (int, float)) else 0
+                norm_ac = _normalize_acodec(raw_acodec)
+                dedup_key = (norm_ac, abr_int)
+                if dedup_key in seen_audio:
+                    continue
+                seen_audio.add(dedup_key)
+                audio_formats.append(fmt)
+
+            # Sort descending by abr.
+            audio_formats.sort(
+                key=lambda f: (
+                    float(a) if isinstance(a := f.get("abr"), (int, float)) else 0.0
+                ),
+                reverse=True,
             )
+
+            if not audio_formats:
+                buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            "🎵 High Quality (MP3)",
+                            callback_data=f"ytdl_dl_{short_id}_bestaudio",
+                        ),
+                    ],
+                )
+            else:
+                for fmt in audio_formats:
+                    format_id_val = fmt.get("format_id")
+                    if not isinstance(format_id_val, str):
+                        continue
+                    raw_ac = fmt.get("acodec", "")
+                    norm_ac = _normalize_acodec(str(raw_ac)) if raw_ac else ""
+                    abr_val = fmt.get("abr")
+                    asr_val = fmt.get("asr")
+
+                    label = "🎵"
+                    if isinstance(abr_val, (int, float)) and abr_val > 0:
+                        label += f" {int(abr_val)} kbps"
+                    if norm_ac and norm_ac != "none":
+                        label += f" • {norm_ac}"
+                    if isinstance(asr_val, (int, float)) and asr_val > 0:
+                        label += f" • {int(asr_val / 1000)} kHz"
+
+                    buttons.append(
+                        [
+                            InlineKeyboardButton(
+                                label,
+                                callback_data=f"ytdl_dl_{short_id}_{format_id_val}",
+                            ),
+                        ],
+                    )
 
         if not buttons:
             buttons.append(
@@ -537,9 +686,7 @@ async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> No
         await query.edit_message_text(f"❌ Failed to fetch formats: {err}")
 
 
-@Client.on_callback_query(  # pyright: ignore[reportArgumentType]
-    filters.regex(r"^ytdl_dl_([a-f0-9]{8})_(.*)$"),  # pyright: ignore[reportArgumentType]
-)
+@on_callback_query(r"^ytdl_dl_([a-f0-9]{8})_(.*)$")
 async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
     """Downloads selected media format and uploads it back to chat.
 
@@ -744,9 +891,7 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
             del ytdl_state[short_id]
 
 
-@Client.on_callback_query(  # pyright: ignore[reportArgumentType]
-    filters.regex(r"^yts_([a-f0-9]{8})_(\d+)$"),  # pyright: ignore[reportArgumentType]
-)
+@on_callback_query(r"^yts_([a-f0-9]{8})_(\d+)$")
 async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> None:
     """Converts a selected search result into a standard ytdl flow.
 
@@ -835,9 +980,7 @@ async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> Non
     del ytsearch_state[short_id]
 
 
-@Client.on_callback_query(  # pyright: ignore[reportArgumentType]
-    filters.regex(r"^ytdl_cancel_([a-f0-9]{8})$"),  # pyright: ignore[reportArgumentType]
-)
+@on_callback_query(r"^ytdl_cancel_([a-f0-9]{8})$")
 async def handle_ytdl_cancel(client: Client, query: CallbackQuery) -> None:
     """Cancels a pending ytdl selection and removes temporary state.
 

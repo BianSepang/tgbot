@@ -1,12 +1,18 @@
 """SQLite-backed persistence layer for command/plugin enabled state."""
 
+import logging
 import sqlite3
+import threading
 from pathlib import Path
 
 from utils.help_registry import PLUGIN_COMMANDS_MAP
 
+logger = logging.getLogger(__name__)
+
 _DB_PATH = Path(__file__).parent.parent / "bot_state.db"
-_conn: sqlite3.Connection | None = None
+# Per-thread storage so that asyncio.to_thread workers each get their own
+# sqlite3.Connection (thread-safe without an explicit lock).
+_local: threading.local = threading.local()
 
 PROTECTED_COMMANDS: frozenset[str] = frozenset(
     {
@@ -22,15 +28,18 @@ PROTECTED_COMMANDS: frozenset[str] = frozenset(
 
 
 def _get_conn() -> sqlite3.Connection:
-    """Returns the shared SQLite connection, opening it lazily on first call.
+    """Returns a per-thread SQLite connection, opening it lazily on first call.
+
+    Each thread (including ``asyncio.to_thread`` workers) receives its own
+    independent connection, ensuring thread-safe concurrent access without
+    an explicit lock.
 
     Returns:
-        The open SQLite connection.
+        The per-thread SQLite connection.
     """
-    global _conn
-    if _conn is None:
-        _conn = sqlite3.connect(_DB_PATH, check_same_thread=False)
-    return _conn
+    if not hasattr(_local, "conn"):
+        _local.conn = sqlite3.connect(_DB_PATH)
+    return _local.conn  # type: ignore[return-value]
 
 
 def init_db() -> None:
@@ -93,12 +102,19 @@ def is_command_enabled(command: str) -> bool:
     """
     if command in PROTECTED_COMMANDS:
         return True
-    conn = _get_conn()
-    row = conn.execute(
-        "SELECT 1 FROM disabled_commands WHERE command = ?",
-        (command,),
-    ).fetchone()
-    return row is None
+    try:
+        conn = _get_conn()
+        row = conn.execute(
+            "SELECT 1 FROM disabled_commands WHERE command = ?",
+            (command,),
+        ).fetchone()
+        return row is None
+    except sqlite3.DatabaseError:
+        logger.exception(
+            "DB read failed for is_command_enabled(%r); defaulting to True",
+            command,
+        )
+        return True
 
 
 def disable_command(command: str) -> None:
@@ -157,12 +173,19 @@ def is_plugin_enabled(plugin: str) -> bool:
     """
     if _is_plugin_all_protected(plugin):
         return True
-    conn = _get_conn()
-    row = conn.execute(
-        "SELECT 1 FROM disabled_plugins WHERE plugin = ?",
-        (plugin,),
-    ).fetchone()
-    return row is None
+    try:
+        conn = _get_conn()
+        row = conn.execute(
+            "SELECT 1 FROM disabled_plugins WHERE plugin = ?",
+            (plugin,),
+        ).fetchone()
+        return row is None
+    except sqlite3.DatabaseError:
+        logger.exception(
+            "DB read failed for is_plugin_enabled(%r); defaulting to True",
+            plugin,
+        )
+        return True
 
 
 def disable_plugin(plugin: str) -> None:

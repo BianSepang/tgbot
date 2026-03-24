@@ -1,6 +1,6 @@
 """Interactive help menu handlers."""
 
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -9,8 +9,8 @@ from pyrogram.types import (
     Message,
 )
 
-from core.filters import enabled_filter
-from utils.help_registry import HELP_REGISTRY, register_command
+from core.handler import command, on_callback_query
+from utils.help_registry import HELP_REGISTRY
 from utils.state_db import is_command_enabled, is_plugin_enabled
 
 
@@ -28,10 +28,7 @@ def get_categories_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
-register_command("General", "help", "Shows this help menu.", plugin="help")
-
-
-@Client.on_message(filters.command("help") & enabled_filter("help", "help"))  # pyright: ignore[reportArgumentType]
+@command("help", category="General", description="Shows this help menu.", plugin="help")
 async def help_command(client: Client, message: Message) -> None:
     """Sends help menu with available command categories.
 
@@ -54,7 +51,7 @@ async def help_command(client: Client, message: Message) -> None:
     await message.reply_text(text, reply_markup=get_categories_keyboard())
 
 
-@Client.on_callback_query(filters.regex(r"^help_cat_([\w ]+)$"))  # pyright: ignore[reportArgumentType]
+@on_callback_query(r"^help_cat_([\w ]+)$")
 async def help_category_callback(client: Client, callback_query: CallbackQuery) -> None:
     """Handles category button presses in the help menu.
 
@@ -88,7 +85,7 @@ async def help_category_callback(client: Client, callback_query: CallbackQuery) 
     await callback_query.edit_message_text(text, reply_markup=back_button)
 
 
-@Client.on_callback_query(filters.regex("^help_back$"))  # pyright: ignore[reportArgumentType]
+@on_callback_query("^help_back$")
 async def help_back_callback(client: Client, callback_query: CallbackQuery) -> None:
     """Returns the user to the top-level help categories menu.
 

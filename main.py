@@ -7,7 +7,14 @@ import signal
 import sys
 from types import FrameType
 
+import plugins.admin  # noqa: F401
+import plugins.control  # noqa: F401
+import plugins.general  # noqa: F401
+import plugins.help  # noqa: F401
+import plugins.ytdl  # noqa: F401
+
 from core.config import API_ID, API_HASH, BOT_TOKEN
+from core.handler import register_handlers
 from pyrogram import Client
 from pyrogram.enums import ParseMode
 from utils.state_db import init_db
@@ -25,7 +32,6 @@ app = Client(
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
-    plugins=dict(root="plugins"),
     parse_mode=ParseMode.MARKDOWN,
 )
 
@@ -66,6 +72,7 @@ if __name__ == "__main__":
 
     logger.info("Bot is starting...")
     init_db()
+    register_handlers(app)
     try:
         app.run()
     except (OSError, RuntimeError) as err:

@@ -1,0 +1,181 @@
+"""Custom command handler registry that unifies help registration and handler binding.
+
+This module replaces Pyrogram's smart-plugin auto-discovery.  Importing a plugin
+module causes its ``@command`` and ``@on_callback_query`` decorators to fire,
+queuing handlers in ``_pending_handlers``.  Once all plugin modules have been
+imported, ``register_handlers(client)`` flushes the queue onto the live client.
+"""
+
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from pyrogram import Client, filters
+from pyrogram.filters import Filter
+from pyrogram.handlers import CallbackQueryHandler, MessageHandler
+from pyrogram.types import CallbackQuery, Message
+
+from core.filters import enabled_filter
+from utils.help_registry import register_command
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _PendingMessageHandler:
+    """Stores a queued message handler pending client registration.
+
+    Attributes:
+        func: Async handler coroutine accepting a client and message.
+        handler_filter: Composed Pyrogram filter for this handler.
+    """
+
+    func: Callable[[Client, Message], Awaitable[None]]
+    handler_filter: Filter
+
+
+@dataclass
+class _PendingCallbackHandler:
+    """Stores a queued callback query handler pending client registration.
+
+    Attributes:
+        func: Async handler coroutine accepting a client and callback query.
+        handler_filter: Composed Pyrogram filter for this handler.
+    """
+
+    func: Callable[[Client, CallbackQuery], Awaitable[None]]
+    handler_filter: Filter
+
+
+# Handlers queued during module-level plugin imports, before the Client is available.
+_pending_handlers: list[_PendingMessageHandler | _PendingCallbackHandler] = []
+
+
+def command(
+    name: str,
+    *,
+    category: str,
+    description: str,
+    plugin: str,
+    usage: str = "",
+    aliases: list[str] | None = None,
+    extra_filters: Filter | None = None,
+) -> Callable[
+    [Callable[[Client, Message], Awaitable[None]]],
+    Callable[[Client, Message], Awaitable[None]],
+]:
+    """Decorator that registers a command in the help registry and queues its handler.
+
+    Replaces the two-step pattern of calling ``register_command()`` followed by
+    ``@Client.on_message(filters.command(...) & ...)`` with a single declaration.
+    ``enabled_filter`` is always composed in automatically.  Use ``extra_filters``
+    to further restrict access (e.g. pass ``admin_filter`` to limit to admins).
+
+    The actual Pyrogram handler is not created until ``register_handlers()`` is
+    called at startup; this allows plugin modules to be imported before the
+    ``Client`` instance exists.
+
+    Args:
+        name: Command name without the slash prefix (e.g. ``"start"``).
+        category: Help-menu category label (e.g. ``"General"``).
+        description: Human-readable description shown in ``/help``.
+        plugin: Plugin key used for enable/disable (e.g. ``"general"``).
+        usage: Short usage hint string (e.g. ``"<url>"``). Empty string if none.
+        aliases: Alternative command names that also trigger this handler.
+        extra_filters: Additional Pyrogram filter AND-composed after the
+            command and enabled filters (e.g. ``admin_filter``).
+
+    Returns:
+        The original handler function, unmodified.
+    """
+
+    def decorator(
+        func: Callable[[Client, Message], Awaitable[None]],
+    ) -> Callable[[Client, Message], Awaitable[None]]:
+        register_command(
+            category,
+            name,
+            description,
+            plugin=plugin,
+            usage=usage,
+            aliases=aliases,
+        )
+
+        cmd_filter: Filter = (
+            filters.command(name)
+            if not aliases
+            else filters.command([name] + aliases)  # pyright: ignore[reportArgumentType]
+        )
+        composed: Filter = cmd_filter & enabled_filter(name, plugin)
+        if extra_filters is not None:
+            composed = composed & extra_filters
+
+        _pending_handlers.append(
+            _PendingMessageHandler(func=func, handler_filter=composed),
+        )
+        return func
+
+    return decorator
+
+
+def on_callback_query(
+    pattern: str,
+    *,
+    extra_filters: Filter | None = None,
+) -> Callable[
+    [Callable[[Client, CallbackQuery], Awaitable[None]]],
+    Callable[[Client, CallbackQuery], Awaitable[None]],
+]:
+    """Decorator that queues a callback query handler for later client registration.
+
+    Args:
+        pattern: Regular expression string matched against the callback data.
+        extra_filters: Additional Pyrogram filter AND-composed with the regex filter.
+
+    Returns:
+        The original handler function, unmodified.
+    """
+
+    def decorator(
+        func: Callable[[Client, CallbackQuery], Awaitable[None]],
+    ) -> Callable[[Client, CallbackQuery], Awaitable[None]]:
+        composed: Filter = filters.regex(pattern)
+        if extra_filters is not None:
+            composed = composed & extra_filters
+
+        _pending_handlers.append(
+            _PendingCallbackHandler(func=func, handler_filter=composed),
+        )
+        return func
+
+    return decorator
+
+
+def register_handlers(client: Client) -> None:
+    """Binds all queued handlers to the given Pyrogram client instance.
+
+    Must be called once at startup after all plugin modules have been imported
+    and before ``client.run()`` or ``client.start()``.
+
+    Args:
+        client: Pyrogram ``Client`` instance to register handlers on.
+
+    Returns:
+        None
+    """
+    if not _pending_handlers:
+        logger.warning(
+            "register_handlers called with an empty handler queue; nothing to register."
+        )
+        return
+    for entry in _pending_handlers:
+        match entry:
+            case _PendingMessageHandler(func=func, handler_filter=handler_filter):
+                client.add_handler(  # pyright: ignore[reportArgumentType]
+                    MessageHandler(func, handler_filter),  # pyright: ignore[reportArgumentType]
+                )
+            case _PendingCallbackHandler(func=func, handler_filter=handler_filter):
+                client.add_handler(  # pyright: ignore[reportArgumentType]
+                    CallbackQueryHandler(func, handler_filter),  # pyright: ignore[reportArgumentType]
+                )
+    _pending_handlers.clear()
