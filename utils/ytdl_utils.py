@@ -1,12 +1,15 @@
 """yt-dlp utility functions: download workers, validation, and media formatting."""
 
 import ipaddress
+import json
+import os
 import re
+import shutil
+import subprocess
 import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable, TypedDict, cast
-import os
 
 import yt_dlp
 
@@ -15,8 +18,8 @@ _DOWNLOADS_DIR = Path("downloads").resolve()
 # Common file-extension lists used when the predicted file path doesn't exist.
 _AUDIO_EXTENSIONS: list[str] = [".m4a", ".ogg", ".opus", ".webm", ".mp4"]
 _VIDEO_EXTENSIONS: list[str] = [
-    ".mkv",
     ".mp4",
+    ".mkv",
     ".webm",
     ".mov",
     ".avi",
@@ -25,6 +28,11 @@ _VIDEO_EXTENSIONS: list[str] = [
     ".m4v",
     ".ts",
 ]
+
+# Thumbnail post-processing limits required by Telegram.
+_THUMBNAIL_EXTENSIONS: list[str] = [".jpg", ".jpeg", ".webp", ".png"]
+_THUMB_MAX_DIM: int = 320
+_THUMB_MAX_BYTES: int = 200 * 1024
 
 
 def _find_file_by_extensions(base_path: str, extensions: list[str]) -> str | None:
@@ -44,11 +52,180 @@ def _find_file_by_extensions(base_path: str, extensions: list[str]) -> str | Non
     return None
 
 
-class DownloadResult(TypedDict):
+def _ffprobe_metadata(file_path: str) -> dict[str, int | None]:
+    """Extracts duration, width, and height from a media file via ffprobe.
+
+    Uses ``shutil.which`` to detect ffprobe at runtime; returns all ``None``
+    values gracefully when ffprobe is unavailable or the probe fails.
+
+    Args:
+        file_path: Absolute path to the media file to probe.
+
+    Returns:
+        Dict with ``"duration"``, ``"width"``, and ``"height"`` keys; each
+        value is an ``int`` when successfully extracted, or ``None`` otherwise.
+    """
+    result: dict[str, int | None] = {
+        "duration": None,
+        "width": None,
+        "height": None,
+    }
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return result
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_streams",
+                "-show_format",
+                file_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            return result
+        data: object = json.loads(proc.stdout)
+        if not isinstance(data, dict):
+            return result
+        fmt = data.get("format")
+        if isinstance(fmt, dict):
+            dur_str = fmt.get("duration")
+            if isinstance(dur_str, str):
+                try:
+                    result["duration"] = int(float(dur_str))
+                except ValueError:
+                    pass
+        streams = data.get("streams")
+        if isinstance(streams, list):
+            for stream in streams:
+                if not isinstance(stream, dict):
+                    continue
+                if stream.get("codec_type") != "video":
+                    continue
+                w = stream.get("width")
+                h = stream.get("height")
+                if isinstance(w, int):
+                    result["width"] = w
+                if isinstance(h, int):
+                    result["height"] = h
+                # Some containers store duration per-stream only.
+                if result["duration"] is None:
+                    dur_str = stream.get("duration")
+                    if isinstance(dur_str, str):
+                        try:
+                            result["duration"] = int(float(dur_str))
+                        except ValueError:
+                            pass
+                break
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+        pass
+    return result
+
+
+def _process_thumbnail(media_path: str) -> str | None:
+    """Locates the yt-dlp thumbnail alongside a media file and returns a path
+    suitable for Telegram's ``thumb=`` parameter.
+
+    When Pillow is available the thumbnail is converted to a JPEG with the
+    longest side ≤ 320 px and size ≤ 200 KB, the original source file is
+    deleted, and the processed path is returned.
+
+    When Pillow is **not** available, or when conversion fails, the raw
+    source thumbnail (as written by yt-dlp) is returned directly so that
+    Telegram still receives a thumbnail.  In either fallback case the caller
+    (via the ``finally`` cleanup block) will delete whichever file path is
+    returned.
+
+    The original source thumbnail is always cleaned up inside this function
+    when Pillow processing succeeds, preventing orphaned files.
+
+    The returned path is validated to remain inside ``_DOWNLOADS_DIR``.
+
+    Args:
+        media_path: Absolute path to the downloaded media file; used to derive
+            the thumbnail filename stem.
+
+    Returns:
+        Absolute path to a thumbnail file for upload, or ``None`` when no
+        thumbnail was written by yt-dlp or the path fails validation.
+    """
+    base = os.path.splitext(media_path)[0]
+    thumb_src: str | None = _find_file_by_extensions(base, _THUMBNAIL_EXTENSIONS)
+    if thumb_src is None:
+        return None
+
+    def _validated(path: str) -> str | None:
+        """Returns ``path`` only if it resolves inside ``_DOWNLOADS_DIR``."""
+        resolved = Path(path).resolve()
+        if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return None
+        return str(resolved)
+
+    # --- Pillow path ---
+    try:
+        from PIL import Image  # type: ignore[import-untyped]
+    except ImportError:
+        # Pillow not installed — send the raw source file as-is.
+        return _validated(thumb_src)
+
+    thumb_dst = base + "_thumb.jpg"
+    try:
+        with Image.open(thumb_src) as img:
+            rgb_img = img.convert("RGB")
+            w, h = rgb_img.size
+            if w > _THUMB_MAX_DIM or h > _THUMB_MAX_DIM:
+                scale = _THUMB_MAX_DIM / max(w, h)
+                new_size = (int(w * scale), int(h * scale))
+                rgb_img = rgb_img.resize(new_size, Image.LANCZOS)  # type: ignore[attr-defined]
+            quality = 85
+            while quality >= 20:
+                rgb_img.save(thumb_dst, "JPEG", quality=quality, optimize=True)
+                if os.path.getsize(thumb_dst) <= _THUMB_MAX_BYTES:
+                    break
+                quality -= 10
+    except (OSError, ValueError, RuntimeError):
+        # Conversion failed — fall back to the raw source file.
+        return _validated(thumb_src)
+
+    # Conversion succeeded: remove the original source thumbnail now so that
+    # only the processed _thumb.jpg needs cleanup by the caller.
+    if thumb_src != thumb_dst:
+        try:
+            os.remove(thumb_src)
+        except OSError:
+            pass
+
+    return _validated(thumb_dst)
+
+
+class _DownloadResultOptional(TypedDict, total=False):
+    """Optional metadata fields for DownloadResult."""
+
+    duration: int | None
+    width: int | None
+    height: int | None
+    performer: str | None
+    track_title: str | None
+    thumbnail_path: str | None
+
+
+class DownloadResult(_DownloadResultOptional):
     """Represents downloaded media metadata used by upload handlers."""
 
     file_path: str
     title: str
+    ext: str
 
 
 class YdlAudioPostprocessor(TypedDict):
@@ -74,6 +251,7 @@ class YdlOptions(TypedDict, total=False):
     format: str
     outtmpl: str
     restrictfilenames: bool
+    writethumbnail: bool
     postprocessors: list[YdlAudioPostprocessor | YdlVideoRemuxer]
     extract_flat: str
     merge_output_format: str
@@ -148,6 +326,7 @@ def download_video(
         "restrictfilenames": True,
         "quiet": True,
         "no_warnings": True,
+        "writethumbnail": True,
     }
 
     if is_audio:
@@ -197,7 +376,7 @@ def download_video(
         # returns (which reflects the *original* format, not the final output).
         _requested = info.get("requested_downloads")
         if isinstance(_requested, list) and _requested:
-            _first = _requested[0]
+            _first = _requested[-1]
             if isinstance(_first, dict):
                 _actual = _first.get("filepath")
                 if isinstance(_actual, str) and os.path.exists(_actual):
@@ -234,10 +413,64 @@ def download_video(
         if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
             raise OSError(f"Resolved file path escapes downloads directory: {resolved}")
 
-        return {
+        title = str(info.get("title", "Unknown Media"))
+        ext = os.path.splitext(str(resolved))[1].lstrip(".")
+
+        # Extract duration / width / height from yt-dlp info.
+        raw_duration = info.get("duration")
+        duration: int | None = (
+            int(raw_duration) if isinstance(raw_duration, (int, float)) else None
+        )
+        raw_width = info.get("width")
+        width: int | None = raw_width if isinstance(raw_width, int) else None
+        raw_height = info.get("height")
+        height: int | None = raw_height if isinstance(raw_height, int) else None
+
+        # Fill any remaining gaps with ffprobe.
+        if duration is None or width is None or height is None:
+            probe = _ffprobe_metadata(str(resolved))
+            if duration is None:
+                duration = probe["duration"]
+            if width is None:
+                width = probe["width"]
+            if height is None:
+                height = probe["height"]
+
+        # performer: artist → uploader → channel
+        raw_artist = info.get("artist")
+        raw_uploader = info.get("uploader")
+        raw_channel = info.get("channel")
+        performer: str | None = (
+            str(raw_artist)
+            if isinstance(raw_artist, str)
+            else str(raw_uploader)
+            if isinstance(raw_uploader, str)
+            else str(raw_channel)
+            if isinstance(raw_channel, str)
+            else None
+        )
+
+        # track_title: track → title
+        raw_track = info.get("track")
+        track_title: str | None = (
+            str(raw_track) if isinstance(raw_track, str) else title
+        )
+
+        # Locate + convert the yt-dlp-written thumbnail.
+        thumbnail_path = _process_thumbnail(str(resolved))
+
+        result: DownloadResult = {
             "file_path": str(resolved),
-            "title": str(info.get("title", "Unknown Media")),
+            "title": title,
+            "ext": ext,
+            "duration": duration,
+            "width": width,
+            "height": height,
+            "performer": performer,
+            "track_title": track_title,
+            "thumbnail_path": thumbnail_path,
         }
+        return result
 
 
 def fetch_search_results(query: str) -> Mapping[str, object]:

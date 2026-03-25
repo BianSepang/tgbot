@@ -120,9 +120,7 @@ def build_download_status_text(
     downloaded = state.get("downloaded_bytes", 0.0)
     total = state.get("total_bytes") or state.get("total_bytes_estimate") or 0.0
     percentage = (downloaded * 100.0 / total) if total > 0 else 0.0
-    progress_bar = _build_progress_bar(
-        percentage, filled_char="\u25cf", empty_char="\u25cb"
-    )
+    progress_bar = _build_progress_bar(percentage)
     speed = state.get("speed", 0.0)
     eta = state.get("eta", 0.0)
 

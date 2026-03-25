@@ -582,6 +582,7 @@ async def _execute_download(
     logger.info("[%s] phase=resolving-metadata", short_id)
 
     file_path: str | None = None
+    thumbnail_path: str | None = None
     progress_queue: asyncio.Queue[DownloadProgress] = asyncio.Queue()
     status_state: DownloadStatusState = {
         "status": "downloading",
@@ -625,6 +626,7 @@ async def _execute_download(
         logger.info("[%s] phase=processing", short_id)
 
         file_path = dl_info["file_path"]
+        thumbnail_path = dl_info.get("thumbnail_path")
         if not file_path:
             raise OSError("Download completed without a valid file path")
 
@@ -633,11 +635,29 @@ async def _execute_download(
 
         state: UploadProgressState = {"last_update": time.time()}
 
+        # Sanitize title for use in file_name: strip path separators.
+        safe_title = dl_info["title"].replace("/", "_").replace("\\", "_")
+        file_name = f"{safe_title}.{dl_info['ext']}"
+
+        # Extract optional metadata into typed locals for the Pyrogram calls.
+        _duration: int | None = dl_info.get("duration")
+        _performer: str | None = dl_info.get("performer")
+        _track_title: str | None = dl_info.get("track_title")
+        _width: int | None = dl_info.get("width")
+        _height: int | None = dl_info.get("height")
+
         if is_audio:
             await client.send_audio(
                 chat_id=query.message.chat.id,
                 audio=file_path,
+                file_name=file_name,
                 caption=f"🎵 **{dl_info['title']}**",
+                # Pyrogram defaults: duration=0, performer=None, title=None,
+                # thumb=None.  The stubs are stricter than the implementation.
+                duration=_duration if _duration is not None else 0,
+                performer=_performer,  # pyright: ignore[reportArgumentType]
+                title=_track_title,  # pyright: ignore[reportArgumentType]
+                thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
                 progress=upload_progress,
                 progress_args=(query.message, state),
             )
@@ -645,7 +665,15 @@ async def _execute_download(
             await client.send_video(
                 chat_id=query.message.chat.id,
                 video=file_path,
+                file_name=file_name,
                 caption=f"🎥 **{dl_info['title']}**",
+                # Pyrogram defaults: duration=0, width=0, height=0, thumb=None.
+                # The stubs are stricter than the implementation.
+                duration=_duration if _duration is not None else 0,
+                width=_width if _width is not None else 0,
+                height=_height if _height is not None else 0,
+                supports_streaming=True,
+                thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
                 progress=upload_progress,
                 progress_args=(query.message, state),
             )
@@ -668,6 +696,13 @@ async def _execute_download(
                 logger.info(f"Cleaned up file: {file_path}")
             except OSError as cleanup_err:
                 logger.warning(f"Failed to cleanup {file_path}: {cleanup_err}")
+
+        if thumbnail_path and os.path.exists(thumbnail_path):
+            try:
+                os.remove(thumbnail_path)
+                logger.info(f"Cleaned up thumbnail: {thumbnail_path}")
+            except OSError as thumb_err:
+                logger.warning(f"Failed to cleanup thumbnail {thumbnail_path}: {thumb_err}")
 
         if short_id in ytdl_state:
             del ytdl_state[short_id]
@@ -783,7 +818,9 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
                     break
 
     if source_ext == "mp4":
-        # Source is already MP4 — skip conversion step.
+        # Source video is MP4 but bestaudio may be Opus (incompatible with
+        # MP4 containers).  Force the MP4 merge path so yt-dlp prefers
+        # AAC audio and guarantees an MP4 output.
         await _execute_download(
             client,
             query,
@@ -792,7 +829,7 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
             format_id,
             is_audio=False,
             convert_to_mp3=False,
-            convert_to_mp4=False,
+            convert_to_mp4=True,
         )
         return
 
