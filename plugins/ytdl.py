@@ -6,6 +6,7 @@ import os
 import time
 import urllib.parse
 import uuid
+from collections.abc import Mapping
 from typing import Literal, cast
 
 from pyrogram import Client
@@ -46,6 +47,40 @@ logger = logging.getLogger(__name__)
 STATUS_UPDATE_INTERVAL_SECONDS: float = 5.0
 
 os.makedirs("downloads", exist_ok=True)
+
+
+async def _validate_session_owner(
+    query: CallbackQuery,
+    state: Mapping[str, Mapping[str, object]],
+    short_id: str,
+) -> bool:
+    """Checks that the callback user owns the given session.
+
+    Validates that the session exists, the query has an associated user, and
+    that user matches the session owner.  On any failure the query is answered
+    with an appropriate alert and ``False`` is returned.
+
+    Args:
+        query: Incoming callback query.
+        state: Session dict (ytdl or ytsearch) keyed by short IDs.
+        short_id: Session identifier extracted from callback data.
+
+    Returns:
+        ``True`` when ownership is confirmed; ``False`` otherwise.
+    """
+    if short_id not in state:
+        await query.answer("Session expired or invalid.", show_alert=True)
+        return False
+    if not query.from_user:
+        await query.answer("Session expired or invalid.", show_alert=True)
+        return False
+    if state[short_id].get("user_id") != query.from_user.id:
+        await query.answer(
+            "This session belongs to another user.",
+            show_alert=True,
+        )
+        return False
+    return True
 
 
 @command(
@@ -175,6 +210,185 @@ async def ytdl_command(client: Client, message: Message) -> None:
             )
 
 
+def _build_video_format_buttons(
+    formats: list[dict[str, object]],
+    short_id: str,
+) -> list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]]:
+    """Builds inline keyboard buttons for available video formats.
+
+    Deduplicates formats by ``(height, normalised_vcodec)`` keeping the
+    highest bitrate variant, sorts descending, and caps at 8 entries.
+    Falls back to a single "Best Video+Audio" button when no individual
+    formats are available.
+
+    Args:
+        formats: Raw format dicts extracted by yt-dlp.
+        short_id: Session identifier for callback data routing.
+
+    Returns:
+        Nested button list ready for ``InlineKeyboardMarkup``.
+    """
+    best_video: dict[tuple[int, str], dict[str, object]] = {}
+    for fmt in formats:
+        raw_vcodec = fmt.get("vcodec")
+        height = fmt.get("height")
+        if not isinstance(raw_vcodec, str) or raw_vcodec == "none":
+            continue
+        if not isinstance(height, int) or height <= 0:
+            continue
+        norm = normalize_vcodec(raw_vcodec)
+        key = (height, norm)
+        vbr_raw = fmt.get("vbr")
+        vbr = float(vbr_raw) if isinstance(vbr_raw, (int, float)) else 0.0
+        existing = best_video.get(key)
+        if existing is None:
+            best_video[key] = fmt
+        else:
+            existing_vbr_raw = existing.get("vbr")
+            existing_vbr = (
+                float(existing_vbr_raw)
+                if isinstance(existing_vbr_raw, (int, float))
+                else 0.0
+            )
+            if vbr > existing_vbr:
+                best_video[key] = fmt
+
+    sorted_video = sorted(
+        best_video.values(),
+        key=lambda f: (
+            int(h) if isinstance(h := f.get("height"), int) else 0,
+            float(v) if isinstance(v := f.get("vbr"), (int, float)) else 0.0,
+        ),
+        reverse=True,
+    )[:8]
+
+    if not sorted_video:
+        fallback: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = [
+            [
+                InlineKeyboardButton(
+                    "🌟 Best Video+Audio",
+                    callback_data=f"ytdl_dl_{short_id}_best",
+                ),
+            ],
+        ]
+        return fallback
+
+    buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
+    for fmt in sorted_video:
+        format_id_val = fmt.get("format_id")
+        if not isinstance(format_id_val, str):
+            continue
+        if not validate_format_id(format_id_val):
+            continue
+        height_val = fmt["height"]
+        raw_vc = fmt.get("vcodec", "")
+        norm_vc = normalize_vcodec(str(raw_vc)) if raw_vc else ""
+        ext_val = fmt.get("ext")
+        vbr_val = fmt.get("vbr")
+
+        label = f"🎬 {height_val}p"
+        if norm_vc and norm_vc != "none":
+            label += f" • {norm_vc}"
+        if isinstance(ext_val, str) and ext_val:
+            label += f" • {ext_val}"
+        if isinstance(vbr_val, (int, float)) and vbr_val > 0:
+            label += f" • {float(vbr_val):.1f} Mbps"
+
+        fid = f"{format_id_val}+bestaudio"
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    label,
+                    callback_data=f"ytdl_dl_{short_id}_{fid}",
+                ),
+            ],
+        )
+    return buttons
+
+
+def _build_audio_format_buttons(
+    formats: list[dict[str, object]],
+    short_id: str,
+) -> list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]]:
+    """Builds inline keyboard buttons for available audio-only formats.
+
+    Deduplicates formats by ``(normalised_acodec, abr)`` and sorts
+    descending by bitrate.  Falls back to a single "High Quality (MP3)"
+    button when no individual formats are available.
+
+    Args:
+        formats: Raw format dicts extracted by yt-dlp.
+        short_id: Session identifier for callback data routing.
+
+    Returns:
+        Nested button list ready for ``InlineKeyboardMarkup``.
+    """
+    seen_audio: set[tuple[str, int]] = set()
+    audio_formats: list[dict[str, object]] = []
+    for fmt in formats:
+        raw_acodec = fmt.get("acodec")
+        raw_vcodec = fmt.get("vcodec")
+        if not isinstance(raw_acodec, str) or raw_acodec == "none":
+            continue
+        if not isinstance(raw_vcodec, str) or raw_vcodec != "none":
+            continue
+        abr_raw = fmt.get("abr")
+        abr_int = int(abr_raw) if isinstance(abr_raw, (int, float)) else 0
+        norm_ac = normalize_acodec(raw_acodec)
+        dedup_key = (norm_ac, abr_int)
+        if dedup_key in seen_audio:
+            continue
+        seen_audio.add(dedup_key)
+        audio_formats.append(fmt)
+
+    audio_formats.sort(
+        key=lambda f: float(a) if isinstance(a := f.get("abr"), (int, float)) else 0.0,
+        reverse=True,
+    )
+
+    if not audio_formats:
+        fallback: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = [
+            [
+                InlineKeyboardButton(
+                    "🎵 High Quality (MP3)",
+                    callback_data=f"ytdl_dl_{short_id}_bestaudio",
+                ),
+            ],
+        ]
+        return fallback
+
+    buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
+    for fmt in audio_formats:
+        format_id_val = fmt.get("format_id")
+        if not isinstance(format_id_val, str):
+            continue
+        raw_ac = fmt.get("acodec", "")
+        norm_ac = normalize_acodec(str(raw_ac)) if raw_ac else ""
+        abr_val = fmt.get("abr")
+        asr_val = fmt.get("asr")
+
+        ext_val = fmt.get("ext")
+        label = "🎵"
+        if isinstance(abr_val, (int, float)) and abr_val > 0:
+            label += f" {int(abr_val)} kbps"
+        if norm_ac and norm_ac != "none":
+            label += f" • {norm_ac}"
+        if isinstance(asr_val, (int, float)) and asr_val > 0:
+            label += f" • {int(asr_val / 1000)} kHz"
+        if isinstance(ext_val, str) and ext_val:
+            label += f" • .{ext_val}"
+
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    label,
+                    callback_data=f"ytdl_dl_{short_id}_{format_id_val}",
+                ),
+            ],
+        )
+    return buttons
+
+
 @on_callback_query(r"^ytdl_type_([a-f0-9]{8})_(audio|video)$")
 async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> None:
     """Handles media type selection before format selection.
@@ -189,23 +403,8 @@ async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> No
     ytdl_state = get_ytdl_state(client)
     short_id = query.matches[0].group(1)
     media_type = cast(Literal["audio", "video"], query.matches[0].group(2))
-    # Ensure the callback has a valid user associated with it.
-    if not query.from_user:
-        await query.answer("Session expired or invalid.", show_alert=True)
-        return
 
-    stored_user_id = ytdl_state[short_id].get("user_id")
-    if not isinstance(stored_user_id, int):
-        await query.answer("Session expired or invalid.", show_alert=True)
-        return
-
-    if stored_user_id != query.from_user.id:
-        await query.answer("Session expired or invalid.", show_alert=True)
-        return
-
-    caller_id = query.from_user.id if query.from_user else 0
-    if ytdl_state[short_id].get("user_id") != caller_id:
-        await query.answer("This session belongs to another user.", show_alert=True)
+    if not await _validate_session_owner(query, ytdl_state, short_id):
         return
 
     ytdl_state[short_id]["type"] = media_type
@@ -222,7 +421,6 @@ async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> No
         info = await loop.run_in_executor(None, fetch_formats, url)
         ytdl_state[short_id]["info"] = dict(info)
 
-        buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
         formats_raw = info.get("formats", [])
         formats: list[dict[str, object]] = []
         if isinstance(formats_raw, list):
@@ -231,153 +429,19 @@ async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> No
                     formats.append(item)
 
         if media_type == "video":
-            # Deduplicate by (height, normalised_vcodec), keeping highest vbr.
-            best_video: dict[tuple[int, str], dict[str, object]] = {}
-            for fmt in formats:
-                raw_vcodec = fmt.get("vcodec")
-                height = fmt.get("height")
-                if not isinstance(raw_vcodec, str) or raw_vcodec == "none":
-                    continue
-                if not isinstance(height, int) or height <= 0:
-                    continue
-                norm = normalize_vcodec(raw_vcodec)
-                key = (height, norm)
-                vbr_raw = fmt.get("vbr")
-                vbr = float(vbr_raw) if isinstance(vbr_raw, (int, float)) else 0.0
-                existing = best_video.get(key)
-                if existing is None:
-                    best_video[key] = fmt
-                else:
-                    existing_vbr_raw = existing.get("vbr")
-                    existing_vbr = (
-                        float(existing_vbr_raw)
-                        if isinstance(existing_vbr_raw, (int, float))
-                        else 0.0
-                    )
-                    if vbr > existing_vbr:
-                        best_video[key] = fmt
-
-            # Sort descending by (height, vbr), cap at 8.
-            sorted_video = sorted(
-                best_video.values(),
-                key=lambda f: (
-                    int(h) if isinstance(h := f.get("height"), int) else 0,
-                    float(v) if isinstance(v := f.get("vbr"), (int, float)) else 0.0,
-                ),
-                reverse=True,
-            )[:8]
-
-            if not sorted_video:
-                buttons.append(
-                    [
-                        InlineKeyboardButton(
-                            "🌟 Best Video+Audio",
-                            callback_data=f"ytdl_dl_{short_id}_best",
-                        ),
-                    ],
-                )
-            else:
-                for fmt in sorted_video:
-                    format_id_val = fmt.get("format_id")
-                    if not isinstance(format_id_val, str):
-                        continue
-                    height_val = fmt["height"]
-                    raw_vc = fmt.get("vcodec", "")
-                    norm_vc = normalize_vcodec(str(raw_vc)) if raw_vc else ""
-                    ext_val = fmt.get("ext")
-                    vbr_val = fmt.get("vbr")
-
-                    label = f"🎬 {height_val}p"
-                    if norm_vc and norm_vc != "none":
-                        label += f" • {norm_vc}"
-                    if isinstance(ext_val, str) and ext_val:
-                        label += f" • {ext_val}"
-                    if isinstance(vbr_val, (int, float)) and vbr_val > 0:
-                        label += f" • {float(vbr_val):.1f} Mbps"
-
-                    fid = f"{format_id_val}+bestaudio"
-                    buttons.append(
-                        [
-                            InlineKeyboardButton(
-                                label,
-                                callback_data=f"ytdl_dl_{short_id}_{fid}",
-                            ),
-                        ],
-                    )
-
+            buttons = _build_video_format_buttons(formats, short_id)
         else:
-            # Collect audio-only formats, deduplicate by (normalised_acodec, abr).
-            seen_audio: set[tuple[str, int]] = set()
-            audio_formats: list[dict[str, object]] = []
-            for fmt in formats:
-                raw_acodec = fmt.get("acodec")
-                raw_vcodec = fmt.get("vcodec")
-                if not isinstance(raw_acodec, str) or raw_acodec == "none":
-                    continue
-                if not isinstance(raw_vcodec, str) or raw_vcodec != "none":
-                    continue
-                abr_raw = fmt.get("abr")
-                abr_int = int(abr_raw) if isinstance(abr_raw, (int, float)) else 0
-                norm_ac = normalize_acodec(raw_acodec)
-                dedup_key = (norm_ac, abr_int)
-                if dedup_key in seen_audio:
-                    continue
-                seen_audio.add(dedup_key)
-                audio_formats.append(fmt)
-
-            # Sort descending by abr.
-            audio_formats.sort(
-                key=lambda f: (
-                    float(a) if isinstance(a := f.get("abr"), (int, float)) else 0.0
-                ),
-                reverse=True,
-            )
-
-            if not audio_formats:
-                buttons.append(
-                    [
-                        InlineKeyboardButton(
-                            "🎵 High Quality (MP3)",
-                            callback_data=f"ytdl_dl_{short_id}_bestaudio",
-                        ),
-                    ],
-                )
-            else:
-                for fmt in audio_formats:
-                    format_id_val = fmt.get("format_id")
-                    if not isinstance(format_id_val, str):
-                        continue
-                    raw_ac = fmt.get("acodec", "")
-                    norm_ac = normalize_acodec(str(raw_ac)) if raw_ac else ""
-                    abr_val = fmt.get("abr")
-                    asr_val = fmt.get("asr")
-
-                    label = "🎵"
-                    if isinstance(abr_val, (int, float)) and abr_val > 0:
-                        label += f" {int(abr_val)} kbps"
-                    if norm_ac and norm_ac != "none":
-                        label += f" • {norm_ac}"
-                    if isinstance(asr_val, (int, float)) and asr_val > 0:
-                        label += f" • {int(asr_val / 1000)} kHz"
-
-                    buttons.append(
-                        [
-                            InlineKeyboardButton(
-                                label,
-                                callback_data=f"ytdl_dl_{short_id}_{format_id_val}",
-                            ),
-                        ],
-                    )
+            buttons = _build_audio_format_buttons(formats, short_id)
 
         if not buttons:
-            buttons.append(
+            buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = [
                 [
                     InlineKeyboardButton(
                         "🎥 Default Quality",
                         callback_data=f"ytdl_dl_{short_id}_best",
                     ),
                 ],
-            )
+            ]
 
         keyboard = InlineKeyboardMarkup(buttons)
         title = info.get("title", "Select Format")
@@ -392,56 +456,128 @@ async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> No
         await query.edit_message_text(f"❌ Failed to fetch formats: {err}")
 
 
-@on_callback_query(r"^ytdl_dl_([a-f0-9]{8})_(.*)$")
-async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
-    """Downloads selected media format and uploads it back to chat.
+async def _monitor_download_progress(
+    download_future: asyncio.Future[DownloadResult],
+    progress_queue: asyncio.Queue[DownloadProgress],
+    status_state: DownloadStatusState,
+    message: Message,
+    format_id: str,
+    short_id: str,
+) -> DownloadResult:
+    """Drains the progress queue and updates the UI while a download runs.
+
+    Blocks until ``download_future`` completes, periodically editing the
+    status message and logging progress to the terminal.
+
+    Args:
+        download_future: Future wrapping the ``download_video`` executor call.
+        progress_queue: Queue receiving yt-dlp progress payloads from the
+            download thread.
+        status_state: Mutable state dict tracking aggregate download progress.
+        message: Telegram message used for status edits.
+        format_id: yt-dlp format selector (for display).
+        short_id: Session identifier (for logging).
+
+    Returns:
+        The ``DownloadResult`` produced by the download future on completion.
+    """
+    last_ui_update = 0.0
+    last_terminal_update = 0.0
+    await safe_edit_status_message(
+        message,
+        build_download_status_text(format_id, status_state),
+    )
+    logger.info("[%s] phase=downloading", short_id)
+
+    while not download_future.done():
+        drained = False
+        while True:
+            try:
+                update = progress_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+            drained = True
+            for key, field_type in (
+                ("status", str),
+                ("downloaded_bytes", (int, float)),
+                ("total_bytes", (int, float)),
+                ("total_bytes_estimate", (int, float)),
+                ("speed", (int, float)),
+                ("eta", (int, float)),
+            ):
+                val = update.get(key)
+                if isinstance(val, field_type):
+                    status_state[key] = (  # pyright: ignore[reportIndexIssue]
+                        float(val) if isinstance(val, (int, float)) else val
+                    )
+
+        now = time.time()
+        if drained and now - last_ui_update >= STATUS_UPDATE_INTERVAL_SECONDS:
+            await safe_edit_status_message(
+                message,
+                build_download_status_text(format_id, status_state),
+            )
+            last_ui_update = now
+
+        if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
+            total_bytes = status_state.get("total_bytes") or status_state.get(
+                "total_bytes_estimate",
+                0.0,
+            )
+            downloaded_bytes = status_state.get("downloaded_bytes", 0.0)
+            progress_pct = (
+                (downloaded_bytes * 100.0 / total_bytes) if total_bytes > 0 else 0.0
+            )
+            logger.info(
+                "[%s] phase=downloading progress=%.1f%% downloaded=%.2fMB",
+                short_id,
+                progress_pct,
+                downloaded_bytes / (1024 * 1024),
+            )
+            last_terminal_update = now
+
+        await asyncio.sleep(0.2)
+
+    return cast(DownloadResult, await download_future)
+
+
+async def _execute_download(
+    client: Client,
+    query: CallbackQuery,
+    short_id: str,
+    url: str,
+    format_id: str,
+    is_audio: bool,
+    convert_to_mp3: bool,
+    convert_to_mp4: bool = False,
+) -> None:
+    """Runs the yt-dlp download, Telegram upload, and cleanup for a media request.
+
+    This private coroutine is shared between the direct-download path
+    (video and audio bestaudio) and the output-format-choice path (audio
+    with a specific format ID).
 
     Args:
         client: Active bot client.
-        query: Callback query with selected format.
+        query: Callback query whose message is used for status edits.
+        short_id: Session identifier used for logging and state cleanup.
+        url: Media source URL.
+        format_id: yt-dlp format selector string.
+        is_audio: True when the result should be uploaded as audio.
+        convert_to_mp3: True to transcode audio to MP3 via FFmpeg;
+            False to preserve the native container. Ignored for video.
+        convert_to_mp4: True to remux video to MP4 container via FFmpeg;
+            False to preserve the native container. Ignored for audio.
 
     Returns:
         None
     """
     ytdl_state = get_ytdl_state(client)
-    short_id = query.matches[0].group(1)
-    format_id = query.matches[0].group(2)
-
-    if not validate_format_id(format_id):
-        await query.answer("Invalid format selection.", show_alert=True)
-        return
-
-    if short_id not in ytdl_state:
-        await query.answer("Session expired or invalid.", show_alert=True)
-        return
-
-    session = ytdl_state[short_id]
-    caller_id = query.from_user.id if query.from_user else 0
-    if session.get("user_id") != caller_id:
-        await query.answer("This session belongs to another user.", show_alert=True)
-        return
-
-    url = session.get("url")
-    media_type = session.get("type")
-    if not isinstance(url, str) or media_type not in {"audio", "video"}:
-        await safe_edit_status_message(query.message, "❌ Session data is invalid.")
-        return
-
-    is_audio = media_type == "audio"
-    logger.info(
-        "[%s] starting media download: type=%s format=%s",
-        short_id,
-        media_type,
-        format_id,
-    )
-
-    if format_id == "best":
-        format_id = "bestvideo+bestaudio/best" if not is_audio else "bestaudio/best"
 
     await safe_edit_status_message(
         query.message,
-        "🔎 **Resolving metadata...**\n"
-        f"**Format:** `{format_id}`",
+        f"🔎 **Resolving metadata...**\n**Format:** `{format_id}`",
     )
     logger.info("[%s] phase=resolving-metadata", short_id)
 
@@ -469,89 +605,27 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
             format_id,
             is_audio,
             _enqueue_progress,
+            convert_to_mp3,
+            convert_to_mp4,
         )
 
-        last_ui_update = 0.0
-        last_terminal_update = 0.0
-        await safe_edit_status_message(
+        dl_info = await _monitor_download_progress(
+            download_future,
+            progress_queue,
+            status_state,
             query.message,
-            build_download_status_text(format_id, status_state),
+            format_id,
+            short_id,
         )
-        logger.info("[%s] phase=downloading", short_id)
 
-        while not download_future.done():
-            drained = False
-            while True:
-                try:
-                    update = progress_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-
-                drained = True
-                status_value = update.get("status")
-                if isinstance(status_value, str):
-                    status_state["status"] = status_value
-
-                downloaded = update.get("downloaded_bytes")
-                if isinstance(downloaded, (int, float)):
-                    status_state["downloaded_bytes"] = float(downloaded)
-
-                total = update.get("total_bytes")
-                if isinstance(total, (int, float)):
-                    status_state["total_bytes"] = float(total)
-
-                total_est = update.get("total_bytes_estimate")
-                if isinstance(total_est, (int, float)):
-                    status_state["total_bytes_estimate"] = float(total_est)
-
-                speed = update.get("speed")
-                if isinstance(speed, (int, float)):
-                    status_state["speed"] = float(speed)
-
-                eta = update.get("eta")
-                if isinstance(eta, (int, float)):
-                    status_state["eta"] = float(eta)
-
-            now = time.time()
-            if drained and now - last_ui_update >= STATUS_UPDATE_INTERVAL_SECONDS:
-                await safe_edit_status_message(
-                    query.message,
-                    build_download_status_text(format_id, status_state),
-                )
-                last_ui_update = now
-
-            if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
-                total_bytes = status_state.get("total_bytes") or status_state.get(
-                    "total_bytes_estimate",
-                    0.0,
-                )
-                downloaded_bytes = status_state.get("downloaded_bytes", 0.0)
-                progress_pct = (
-                    (downloaded_bytes * 100.0 / total_bytes)
-                    if total_bytes > 0
-                    else 0.0
-                )
-                logger.info(
-                    "[%s] phase=downloading progress=%.1f%% downloaded=%.2fMB",
-                    short_id,
-                    progress_pct,
-                    downloaded_bytes / (1024 * 1024),
-                )
-                last_terminal_update = now
-
-            await asyncio.sleep(0.2)
-
-        dl_info = cast(DownloadResult, await download_future)
         await safe_edit_status_message(
             query.message,
-            "⚙️ **Processing media...**\n"
-            f"**Format:** `{format_id}`",
+            f"⚙️ **Processing media...**\n**Format:** `{format_id}`",
         )
         logger.info("[%s] phase=processing", short_id)
 
         file_path = dl_info["file_path"]
-        resolved_file_path = file_path
-        if not resolved_file_path:
+        if not file_path:
             raise OSError("Download completed without a valid file path")
 
         await safe_edit_status_message(query.message, "📤 **Uploading...**")
@@ -562,7 +636,7 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
         if is_audio:
             await client.send_audio(
                 chat_id=query.message.chat.id,
-                audio=resolved_file_path,
+                audio=file_path,
                 caption=f"🎵 **{dl_info['title']}**",
                 progress=upload_progress,
                 progress_args=(query.message, state),
@@ -570,7 +644,7 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
         else:
             await client.send_video(
                 chat_id=query.message.chat.id,
-                video=resolved_file_path,
+                video=file_path,
                 caption=f"🎥 **{dl_info['title']}**",
                 progress=upload_progress,
                 progress_args=(query.message, state),
@@ -583,7 +657,9 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
 
     except (DownloadError, OSError, RuntimeError, ValueError) as err:
         logger.error(f"ytdl error: {err}", exc_info=True)
-        await safe_edit_status_message(query.message, f"❌ **An error occurred:**\n{err}")
+        await safe_edit_status_message(
+            query.message, f"❌ **An error occurred:**\n{err}"
+        )
 
     finally:
         if file_path and os.path.exists(file_path):
@@ -595,6 +671,210 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
 
         if short_id in ytdl_state:
             del ytdl_state[short_id]
+
+
+@on_callback_query(r"^ytdl_dl_([a-f0-9]{8})_(.*)$")
+async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
+    """Handles format selection and routes to the appropriate download flow.
+
+    For video formats and bestaudio fallbacks the download starts immediately.
+    For audio with a specific format ID the user is first prompted to choose
+    between keeping the native container or converting to MP3.
+
+    Args:
+        client: Active bot client.
+        query: Callback query with selected format.
+
+    Returns:
+        None
+    """
+    ytdl_state = get_ytdl_state(client)
+    short_id = query.matches[0].group(1)
+    format_id = query.matches[0].group(2)
+
+    if not validate_format_id(format_id):
+        await query.answer("Invalid format selection.", show_alert=True)
+        return
+
+    if not await _validate_session_owner(query, ytdl_state, short_id):
+        return
+
+    session = ytdl_state[short_id]
+    url = session.get("url")
+    media_type = session.get("type")
+    if not isinstance(url, str) or media_type not in {"audio", "video"}:
+        await safe_edit_status_message(query.message, "❌ Session data is invalid.")
+        return
+
+    is_audio = media_type == "audio"
+    logger.info(
+        "[%s] starting media download: type=%s format=%s",
+        short_id,
+        media_type,
+        format_id,
+    )
+
+    if format_id == "best":
+        format_id = "bestvideo+bestaudio/best" if not is_audio else "bestaudio/best"
+
+    # For specific audio format IDs let the user choose the output container
+    # before the download begins. Bestaudio fallbacks go straight to MP3.
+    if is_audio and format_id not in {"bestaudio", "bestaudio/best"}:
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "🎵 Keep Native",
+                        callback_data=f"ytdl_out_{short_id}_{format_id}_native",
+                    ),
+                    InlineKeyboardButton(
+                        "🔄 Convert to MP3",
+                        callback_data=f"ytdl_out_{short_id}_{format_id}_mp3",
+                    ),
+                ],
+            ],
+        )
+        await query.edit_message_text(
+            "Choose the output format:", reply_markup=keyboard
+        )
+        return
+
+    if is_audio:
+        # Bestaudio fallback — convert directly to MP3.
+        await _execute_download(
+            client,
+            query,
+            short_id,
+            url,
+            format_id,
+            is_audio=True,
+            convert_to_mp3=True,
+        )
+        return
+
+    # --- Video path ---
+    # For the "best" fallback (expanded above) go straight to MP4.
+    if format_id == "bestvideo+bestaudio/best":
+        await _execute_download(
+            client,
+            query,
+            short_id,
+            url,
+            format_id,
+            is_audio=False,
+            convert_to_mp3=False,
+            convert_to_mp4=True,
+        )
+        return
+
+    # Look up source container extension from session metadata to decide
+    # whether a native-vs-MP4 step is needed.
+    source_ext: str | None = None
+    base_fid = format_id.split("+")[0]
+    info_raw = session.get("info")
+    if isinstance(info_raw, dict):
+        fmt_list = info_raw.get("formats", [])
+        if isinstance(fmt_list, list):
+            for fmt_item in fmt_list:
+                if isinstance(fmt_item, dict) and fmt_item.get("format_id") == base_fid:
+                    ext_val = fmt_item.get("ext")
+                    if isinstance(ext_val, str):
+                        source_ext = ext_val
+                    break
+
+    if source_ext == "mp4":
+        # Source is already MP4 — skip conversion step.
+        await _execute_download(
+            client,
+            query,
+            short_id,
+            url,
+            format_id,
+            is_audio=False,
+            convert_to_mp3=False,
+            convert_to_mp4=False,
+        )
+        return
+
+    # Non-MP4 source — prompt the user to keep native or remux to MP4.
+    native_label = f"🎬 Keep Native (.{source_ext})" if source_ext else "🎬 Keep Native"
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    native_label,
+                    callback_data=f"ytdl_out_{short_id}_{format_id}_native",
+                ),
+                InlineKeyboardButton(
+                    "🔄 Convert to MP4",
+                    callback_data=f"ytdl_out_{short_id}_{format_id}_mp4",
+                ),
+            ],
+        ],
+    )
+    await query.edit_message_text("Choose the output container:", reply_markup=keyboard)
+
+
+@on_callback_query(r"^ytdl_out_([a-f0-9]{8})_(.+?)_(native|mp3|mp4)$")
+async def handle_ytdl_output(client: Client, query: CallbackQuery) -> None:
+    """Handles the output format container choice for audio and video downloads.
+
+    Args:
+        client: Active bot client.
+        query: Callback query containing session ID, format ID, and output choice
+            (``native`` or ``mp3`` for audio; ``native`` or ``mp4`` for video).
+
+    Returns:
+        None
+    """
+    ytdl_state = get_ytdl_state(client)
+    short_id = query.matches[0].group(1)
+    format_id = query.matches[0].group(2)
+    output_choice = cast(Literal["native", "mp3", "mp4"], query.matches[0].group(3))
+
+    if not validate_format_id(format_id):
+        await query.answer("Invalid format selection.", show_alert=True)
+        return
+
+    if not await _validate_session_owner(query, ytdl_state, short_id):
+        return
+
+    session = ytdl_state[short_id]
+    url = session.get("url")
+    media_type = session.get("type")
+    if not isinstance(url, str) or media_type not in {"audio", "video"}:
+        await safe_edit_status_message(query.message, "❌ Session data is invalid.")
+        return
+
+    is_audio = media_type == "audio"
+    logger.info(
+        "[%s] output choice: format=%s output=%s",
+        short_id,
+        format_id,
+        output_choice,
+    )
+
+    if is_audio:
+        await _execute_download(
+            client,
+            query,
+            short_id,
+            url,
+            format_id,
+            is_audio=True,
+            convert_to_mp3=(output_choice == "mp3"),
+        )
+    else:
+        await _execute_download(
+            client,
+            query,
+            short_id,
+            url,
+            format_id,
+            is_audio=False,
+            convert_to_mp3=False,
+            convert_to_mp4=(output_choice == "mp4"),
+        )
 
 
 @on_callback_query(r"^yts_([a-f0-9]{8})_(\d+)$")
@@ -613,15 +893,10 @@ async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> Non
     short_id = query.matches[0].group(1)
     index = int(query.matches[0].group(2))
 
-    if short_id not in ytsearch_state:
-        await query.answer("Search session expired.", show_alert=True)
+    if not await _validate_session_owner(query, ytsearch_state, short_id):
         return
 
     session = ytsearch_state[short_id]
-    caller_id = query.from_user.id if query.from_user else 0
-    if session.get("user_id") != caller_id:
-        await query.answer("This session belongs to another user.", show_alert=True)
-        return
 
     results = session.get("results", [])
 
@@ -644,7 +919,7 @@ async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> Non
     ytdl_state[ytdl_short_id] = {
         "url": video_url,
         "timestamp": time.time(),
-        "user_id": caller_id,
+        "user_id": query.from_user.id,
     }
 
     keyboard = InlineKeyboardMarkup(
@@ -670,7 +945,9 @@ async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> Non
 
     title = selected_video.get("title", "Video")
     title_text = title if isinstance(title, str) else "Video"
-    duration_text = format_duration(cast(int | float | None, selected_video.get("duration")))
+    duration_text = format_duration(
+        cast(int | float | None, selected_video.get("duration"))
+    )
     channel_value = selected_video.get("channel") or selected_video.get("uploader")
     channel_text = channel_value if isinstance(channel_value, str) else "Unknown"
     await query.edit_message_text(
@@ -701,9 +978,7 @@ async def handle_ytdl_cancel(client: Client, query: CallbackQuery) -> None:
     short_id = query.matches[0].group(1)
 
     if short_id in ytdl_state:
-        caller_id = query.from_user.id if query.from_user else 0
-        if ytdl_state[short_id].get("user_id") != caller_id:
-            await query.answer("This session belongs to another user.", show_alert=True)
+        if not await _validate_session_owner(query, ytdl_state, short_id):
             return
         del ytdl_state[short_id]
 

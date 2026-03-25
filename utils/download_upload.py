@@ -19,18 +19,18 @@ class UploadProgressState(TypedDict):
 
 def _build_progress_bar(
     percentage: float,
-    width: int = 12,
+    width: int = 10,
     *,
-    filled_char: str = "#",
-    empty_char: str = "-",
+    filled_char: str = "●",
+    empty_char: str = "○",
 ) -> str:
     """Builds a fixed-width ASCII progress bar.
 
     Args:
         percentage: Completion percentage from 0.0 to 100.0.
         width: Number of slots in the bar.
-        filled_char: Character used for completed slots. Defaults to ``"#"``.
-        empty_char: Character used for empty slots. Defaults to ``"-"``.
+        filled_char: Character used for completed slots. Defaults to ``"●"``.
+        empty_char: Character used for empty slots. Defaults to ``"○"``.
 
     Returns:
         A progress bar string like ``[####------]``.
@@ -120,7 +120,9 @@ def build_download_status_text(
     downloaded = state.get("downloaded_bytes", 0.0)
     total = state.get("total_bytes") or state.get("total_bytes_estimate") or 0.0
     percentage = (downloaded * 100.0 / total) if total > 0 else 0.0
-    progress_bar = _build_progress_bar(percentage, filled_char="\u25cf", empty_char="\u25cb")
+    progress_bar = _build_progress_bar(
+        percentage, filled_char="\u25cf", empty_char="\u25cb"
+    )
     speed = state.get("speed", 0.0)
     eta = state.get("eta", 0.0)
 

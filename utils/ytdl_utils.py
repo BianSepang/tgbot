@@ -12,6 +12,37 @@ import yt_dlp
 
 _DOWNLOADS_DIR = Path("downloads").resolve()
 
+# Common file-extension lists used when the predicted file path doesn't exist.
+_AUDIO_EXTENSIONS: list[str] = [".m4a", ".ogg", ".opus", ".webm", ".mp4"]
+_VIDEO_EXTENSIONS: list[str] = [
+    ".mkv",
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".avi",
+    ".flv",
+    ".3gp",
+    ".m4v",
+    ".ts",
+]
+
+
+def _find_file_by_extensions(base_path: str, extensions: list[str]) -> str | None:
+    """Searches for an existing file by trying each extension against a base path.
+
+    Args:
+        base_path: File path without an extension (stem only).
+        extensions: Ordered list of extensions to try (e.g. ``[".mp4", ".webm"]``).
+
+    Returns:
+        The first matching path that exists on disk, or ``None`` if no match.
+    """
+    for ext in extensions:
+        candidate = base_path + ext
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
 
 class DownloadResult(TypedDict):
     """Represents downloaded media metadata used by upload handlers."""
@@ -28,6 +59,13 @@ class YdlAudioPostprocessor(TypedDict):
     preferredquality: str
 
 
+class YdlVideoRemuxer(TypedDict):
+    """Shape of the FFmpeg video remuxer postprocessor options."""
+
+    key: str
+    preferedformat: str
+
+
 class YdlOptions(TypedDict, total=False):
     """Subset of yt-dlp options used by this bot."""
 
@@ -36,8 +74,9 @@ class YdlOptions(TypedDict, total=False):
     format: str
     outtmpl: str
     restrictfilenames: bool
-    postprocessors: list[YdlAudioPostprocessor]
+    postprocessors: list[YdlAudioPostprocessor | YdlVideoRemuxer]
     extract_flat: str
+    merge_output_format: str
     progress_hooks: list[Callable[[dict[str, object]], None]]
 
 
@@ -81,6 +120,8 @@ def download_video(
     format_id: str,
     is_audio: bool,
     progress_hook: Callable[[DownloadProgress], None] | None = None,
+    convert_to_mp3: bool = False,
+    convert_to_mp4: bool = False,
 ) -> DownloadResult:
     """Downloads selected media and returns upload metadata.
 
@@ -89,6 +130,13 @@ def download_video(
         format_id: yt-dlp format selector.
         is_audio: True for audio conversion workflow.
         progress_hook: Optional callback receiving yt-dlp progress payloads.
+        convert_to_mp3: When True and is_audio is also True, transcodes the
+            downloaded audio to MP3 via FFmpeg. When False the native
+            container is preserved. Ignored when is_audio is False.
+        convert_to_mp4: When True and is_audio is False, sets
+            merge_output_format to ``"mp4"`` and adds the FFmpegVideoRemuxer
+            postprocessor to guarantee an MP4 output container. Ignored
+            when is_audio is True.
 
     Returns:
         DownloadResult containing file path and title.
@@ -104,15 +152,36 @@ def download_video(
 
     if is_audio:
         options["format"] = format_id if format_id else "bestaudio/best"
+        if convert_to_mp3:
+            options["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                },
+            ]
+    elif convert_to_mp4:
+        # Prefer AAC/M4A audio so the merged streams are MP4-compatible.
+        # Opus audio cannot be cleanly muxed into MP4 containers, which causes
+        # yt-dlp to silently fall back to webm/mkv even when
+        # merge_output_format is set.
+        if "+" in format_id:
+            video_part = format_id.split("+")[0]
+            options["format"] = (
+                f"{video_part}+bestaudio[ext=m4a]"
+                f"/{video_part}+bestaudio[acodec^=mp4a]"
+                f"/{format_id}"
+            )
+        options["merge_output_format"] = "mp4"
         options["postprocessors"] = [
             {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
+                "key": "FFmpegVideoRemuxer",
+                "preferedformat": "mp4",
             },
         ]
 
     if progress_hook is not None:
+
         def _progress_hook(payload: dict[str, object]) -> None:
             progress_hook(cast(DownloadProgress, payload))
 
@@ -122,34 +191,48 @@ def download_video(
         info = ydl.extract_info(url, download=True)
         file_path = ydl.prepare_filename(info)
 
+        # Prefer the filepath reported by yt-dlp's requested_downloads over
+        # the template prediction.  Postprocessors (remuxer, audio extractor)
+        # may write a file with a different extension than prepare_filename
+        # returns (which reflects the *original* format, not the final output).
+        _requested = info.get("requested_downloads")
+        if isinstance(_requested, list) and _requested:
+            _first = _requested[0]
+            if isinstance(_first, dict):
+                _actual = _first.get("filepath")
+                if isinstance(_actual, str) and os.path.exists(_actual):
+                    file_path = _actual
+
         if is_audio:
-            # After FFmpegExtractAudio the extension is always .mp3 regardless
-            # of the original container — resolve it explicitly.
-            base_path = os.path.splitext(file_path)[0]
-            mp3_path = base_path + ".mp3"
-            if os.path.exists(mp3_path):
-                file_path = mp3_path
-            else:
-                # Fallback: search for any audio file written by yt-dlp.
-                for ext in [".m4a", ".ogg", ".opus", ".webm"]:
-                    candidate = base_path + ext
-                    if os.path.exists(candidate):
-                        file_path = candidate
-                        break
+            if convert_to_mp3:
+                # After FFmpegExtractAudio the extension is always .mp3
+                # regardless of the original container — resolve explicitly.
+                base_path = os.path.splitext(file_path)[0]
+                mp3_path = base_path + ".mp3"
+                if os.path.exists(mp3_path):
+                    file_path = mp3_path
+                else:
+                    file_path = (
+                        _find_file_by_extensions(base_path, _AUDIO_EXTENSIONS)
+                        or file_path
+                    )
+            elif not os.path.exists(file_path):
+                # Native container — locate the file yt-dlp actually wrote.
+                base_path = os.path.splitext(file_path)[0]
+                file_path = (
+                    _find_file_by_extensions(base_path, _AUDIO_EXTENSIONS) or file_path
+                )
         elif not os.path.exists(file_path):
             base_path = os.path.splitext(file_path)[0]
-            for ext in [".mkv", ".mp4", ".webm"]:
-                if os.path.exists(base_path + ext):
-                    file_path = base_path + ext
-                    break
+            file_path = (
+                _find_file_by_extensions(base_path, _VIDEO_EXTENSIONS) or file_path
+            )
 
         # Guard against path-traversal: ensure the resolved path stays inside
         # the downloads directory.
         resolved = Path(file_path).resolve()
         if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
-            raise OSError(
-                f"Resolved file path escapes downloads directory: {resolved}"
-            )
+            raise OSError(f"Resolved file path escapes downloads directory: {resolved}")
 
         return {
             "file_path": str(resolved),
