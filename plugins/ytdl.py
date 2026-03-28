@@ -9,6 +9,8 @@ import uuid
 from collections.abc import Mapping
 from typing import Literal, cast
 
+import aiofiles.os
+
 from pyrogram import Client
 from pyrogram.types import (
     CallbackQuery,
@@ -161,8 +163,7 @@ async def ytdl_command(client: Client, message: Message) -> None:
         )
 
         try:
-            loop = asyncio.get_running_loop()
-            info = await loop.run_in_executor(None, fetch_search_results, input_text)
+            info = await fetch_search_results(input_text)
 
             entries_raw = info.get("entries", [])
             entries: list[dict[str, object]] = []
@@ -412,14 +413,13 @@ async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> No
 
     await query.edit_message_text("🔄 Fetching available formats... Please wait.")
 
-    loop = asyncio.get_running_loop()
     url = ytdl_state[short_id].get("url")
     if not isinstance(url, str):
         await query.edit_message_text("❌ Session data is invalid.")
         return
 
     try:
-        info = await loop.run_in_executor(None, fetch_formats, url)
+        info = await fetch_formats(url)
         ytdl_state[short_id]["info"] = dict(info)
 
         formats_raw = info.get("formats", [])
@@ -600,15 +600,15 @@ async def _execute_download(
         loop.call_soon_threadsafe(progress_queue.put_nowait, progress)
 
     try:
-        download_future = loop.run_in_executor(
-            None,
-            download_video,
-            url,
-            format_id,
-            is_audio,
-            _enqueue_progress,
-            convert_to_mp3,
-            convert_to_mp4,
+        download_future = asyncio.create_task(
+            download_video(
+                url=url,
+                format_id=format_id,
+                is_audio=is_audio,
+                progress_hook=_enqueue_progress,
+                convert_to_mp3=convert_to_mp3,
+                convert_to_mp4=convert_to_mp4,
+            ),
         )
 
         dl_info = await _monitor_download_progress(
@@ -697,11 +697,11 @@ async def _execute_download(
         )
 
     finally:
-        if file_path and os.path.exists(file_path):
-            cleanup_file(file_path, logger)
+        if file_path and await aiofiles.os.path.exists(file_path):
+            await cleanup_file(file_path, logger)
 
-        if thumbnail_path and os.path.exists(thumbnail_path):
-            cleanup_file(thumbnail_path, logger)
+        if thumbnail_path and await aiofiles.os.path.exists(thumbnail_path):
+            await cleanup_file(thumbnail_path, logger)
 
         if short_id in ytdl_state:
             del ytdl_state[short_id]

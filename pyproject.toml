@@ -5,6 +5,8 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "aiofiles>=24.1.0",
+    "aiosqlite>=0.21.0",
     "pillow>=12.1.1",
     "pyrofork>=2.3.69",
     "TgCrypto>=1.2.5",

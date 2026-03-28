@@ -4,6 +4,8 @@ import asyncio
 import logging
 import os
 import time
+
+import aiofiles.os
 import urllib.parse
 
 from pyrogram import Client
@@ -69,7 +71,7 @@ def _filename_from_aria2(status: Aria2Status) -> str:
     return "download"
 
 
-def _filepath_from_aria2(status: Aria2Status) -> str | None:
+async def _filepath_from_aria2(status: Aria2Status) -> str | None:
     """Extracts the absolute file path from an aria2c status response.
 
     Args:
@@ -83,7 +85,7 @@ def _filepath_from_aria2(status: Aria2Status) -> str | None:
         first = files[0]
         if isinstance(first, dict):
             path = first.get("path")
-            if isinstance(path, str) and path and os.path.exists(path):
+            if isinstance(path, str) and path and await aiofiles.os.path.exists(path):
                 return path
     return None
 
@@ -204,8 +206,8 @@ async def _monitor_download(
                 return
 
         if aria2_status == "complete":
-            file_path = _filepath_from_aria2(status)
-            if file_path and os.path.exists(file_path):
+            file_path = await _filepath_from_aria2(status)
+            if file_path and await aiofiles.os.path.exists(file_path):
                 async with state.lock:
                     if gid in state.entries:
                         state.entries[gid]["status"] = "uploading"
@@ -221,16 +223,12 @@ async def _monitor_download(
                     now = time.time()
                     tick_delta = now - _upload_tracker["last_tick"]
                     if tick_delta > 0:
-                        speed = (
-                            current - _upload_tracker["last_bytes"]
-                        ) / tick_delta
+                        speed = (current - _upload_tracker["last_bytes"]) / tick_delta
                     else:
                         speed = 0.0
 
                     # Force immediate refresh on the first real tick.
-                    first_tick = (
-                        _upload_tracker["last_bytes"] == 0 and current > 0
-                    )
+                    first_tick = _upload_tracker["last_bytes"] == 0 and current > 0
 
                     _upload_tracker["last_bytes"] = current
                     _upload_tracker["last_tick"] = now
@@ -252,7 +250,9 @@ async def _monitor_download(
                         if first_tick:
                             state.last_edit = 0.0
                         await _refresh_status_message(
-                            client, chat_id, state,
+                            client,
+                            chat_id,
+                            state,
                         )
 
                 safe_name = os.path.basename(file_path).replace("/", "_")
@@ -303,13 +303,13 @@ async def _monitor_download(
         if file_path is None:
             try:
                 final_status = await tell_status(gid)
-                file_path = _filepath_from_aria2(final_status)
+                file_path = await _filepath_from_aria2(final_status)
             except Exception:
                 pass
 
         # Cleanup downloaded file.
-        if file_path and os.path.exists(file_path):
-            cleanup_file(file_path, logger)
+        if file_path and await aiofiles.os.path.exists(file_path):
+            await cleanup_file(file_path, logger)
 
         # Remove finished entry and task handle; if last, finalize the status message.
         final_msg: Message | None = None
@@ -501,9 +501,7 @@ async def cancel_command(client: Client, message: Message) -> None:
             return
 
         if len(matches) > 1:
-            lines = "\n".join(
-                f"• `{g[:8]}` — {e['filename']}" for g, e in matches
-            )
+            lines = "\n".join(f"• `{g[:8]}` — {e['filename']}" for g, e in matches)
             await message.reply_text(
                 f"⚠️ GID `{arg}` matches **{len(matches)}** downloads."
                 f" Please be more specific:\n\n{lines}"
@@ -512,9 +510,7 @@ async def cancel_command(client: Client, message: Message) -> None:
 
         full_gid, entry = matches[0]
         if entry["user_id"] != user_id and not is_admin:
-            await message.reply_text(
-                "❌ You can only cancel your own downloads."
-            )
+            await message.reply_text("❌ You can only cancel your own downloads.")
             return
 
     task = state.tasks.get(full_gid)

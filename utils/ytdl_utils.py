@@ -1,17 +1,18 @@
 """yt-dlp utility functions: download workers, validation, and media formatting."""
 
+import asyncio
 import ipaddress
 import json
 import logging
 import os
 import re
 import shutil
-import subprocess
 import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable, TypedDict, cast
 
+import aiofiles.os
 import yt_dlp
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,10 @@ _THUMB_MAX_DIM: int = 320
 _THUMB_MAX_BYTES: int = 200 * 1024
 
 
-def _find_file_by_extensions(base_path: str, extensions: list[str]) -> str | None:
+async def _find_file_by_extensions(
+    base_path: str,
+    extensions: list[str],
+) -> str | None:
     """Searches for an existing file by trying each extension against a base path.
 
     Args:
@@ -50,12 +54,12 @@ def _find_file_by_extensions(base_path: str, extensions: list[str]) -> str | Non
     """
     for ext in extensions:
         candidate = base_path + ext
-        if os.path.exists(candidate):
+        if await aiofiles.os.path.exists(candidate):
             return candidate
     return None
 
 
-def _ffprobe_metadata(file_path: str) -> dict[str, int | None]:
+async def _ffprobe_metadata(file_path: str) -> dict[str, int | None]:
     """Extracts duration, width, and height from a media file via ffprobe.
 
     Uses ``shutil.which`` to detect ffprobe at runtime; returns all ``None``
@@ -73,28 +77,31 @@ def _ffprobe_metadata(file_path: str) -> dict[str, int | None]:
         "width": None,
         "height": None,
     }
-    ffprobe_bin = shutil.which("ffprobe")
+    ffprobe_bin = await asyncio.to_thread(shutil.which, "ffprobe")
     if not ffprobe_bin:
         return result
     try:
-        proc = subprocess.run(
-            [
-                ffprobe_bin,
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_streams",
-                "-show_format",
-                file_path,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
+        proc = await asyncio.create_subprocess_exec(
+            ffprobe_bin,
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+            file_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return result
         if proc.returncode != 0:
             return result
-        data: object = json.loads(proc.stdout)
+        data: object = json.loads(stdout.decode())
         if not isinstance(data, dict):
             return result
         fmt = data.get("format")
@@ -127,12 +134,12 @@ def _ffprobe_metadata(file_path: str) -> dict[str, int | None]:
                         except ValueError:
                             pass
                 break
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+    except (OSError, json.JSONDecodeError, ValueError):
         pass
     return result
 
 
-def _process_thumbnail(media_path: str) -> str | None:
+async def _process_thumbnail(media_path: str) -> str | None:
     """Locates the yt-dlp thumbnail alongside a media file and returns a path
     suitable for Telegram's ``thumb=`` parameter.
 
@@ -160,16 +167,19 @@ def _process_thumbnail(media_path: str) -> str | None:
         thumbnail was written by yt-dlp or the path fails validation.
     """
     base = os.path.splitext(media_path)[0]
-    thumb_src: str | None = _find_file_by_extensions(base, _THUMBNAIL_EXTENSIONS)
+    thumb_src: str | None = await _find_file_by_extensions(
+        base,
+        _THUMBNAIL_EXTENSIONS,
+    )
     if thumb_src is None:
         return None
 
-    def _validated(path: str) -> str | None:
+    async def _validated(path: str) -> str | None:
         """Returns ``path`` only if it resolves inside ``_DOWNLOADS_DIR``."""
         resolved = Path(path).resolve()
         if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
             try:
-                os.remove(path)
+                await aiofiles.os.remove(path)
             except OSError:
                 pass
             return None
@@ -180,36 +190,53 @@ def _process_thumbnail(media_path: str) -> str | None:
         from PIL import Image  # type: ignore[import-untyped]
     except ImportError:
         # Pillow not installed — send the raw source file as-is.
-        return _validated(thumb_src)
+        return await _validated(thumb_src)
 
     thumb_dst = base + "_thumb.jpg"
-    try:
-        with Image.open(thumb_src) as img:
-            rgb_img = img.convert("RGB")
-            w, h = rgb_img.size
-            if w > _THUMB_MAX_DIM or h > _THUMB_MAX_DIM:
-                scale = _THUMB_MAX_DIM / max(w, h)
-                new_size = (int(w * scale), int(h * scale))
-                rgb_img = rgb_img.resize(new_size, Image.LANCZOS)  # type: ignore[attr-defined]
-            quality = 85
-            while quality >= 20:
-                rgb_img.save(thumb_dst, "JPEG", quality=quality, optimize=True)
-                if os.path.getsize(thumb_dst) <= _THUMB_MAX_BYTES:
-                    break
-                quality -= 10
-    except (OSError, ValueError, RuntimeError):
+
+    def _pillow_convert() -> bool:
+        """Runs Pillow thumbnail conversion synchronously.
+
+        Returns:
+            True on success, False on failure.
+        """
+        try:
+            with Image.open(thumb_src) as img:
+                rgb_img = img.convert("RGB")
+                w, h = rgb_img.size
+                if w > _THUMB_MAX_DIM or h > _THUMB_MAX_DIM:
+                    scale = _THUMB_MAX_DIM / max(w, h)
+                    new_size = (int(w * scale), int(h * scale))
+                    rgb_img = rgb_img.resize(new_size, Image.LANCZOS)  # type: ignore[attr-defined]
+                quality = 85
+                while quality >= 20:
+                    rgb_img.save(
+                        thumb_dst,
+                        "JPEG",
+                        quality=quality,
+                        optimize=True,
+                    )
+                    if os.path.getsize(thumb_dst) <= _THUMB_MAX_BYTES:
+                        break
+                    quality -= 10
+        except (OSError, ValueError, RuntimeError):
+            return False
+        return True
+
+    success = await asyncio.to_thread(_pillow_convert)
+    if not success:
         # Conversion failed — fall back to the raw source file.
-        return _validated(thumb_src)
+        return await _validated(thumb_src)
 
     # Conversion succeeded: remove the original source thumbnail now so that
     # only the processed _thumb.jpg needs cleanup by the caller.
     if thumb_src != thumb_dst:
         try:
-            os.remove(thumb_src)
+            await aiofiles.os.remove(thumb_src)
         except OSError:
             pass
 
-    return _validated(thumb_dst)
+    return await _validated(thumb_dst)
 
 
 class _DownloadResultOptional(TypedDict, total=False):
@@ -274,7 +301,7 @@ class DownloadProgress(TypedDict, total=False):
     filename: str
 
 
-def fetch_formats(url: str) -> Mapping[str, object]:
+async def fetch_formats(url: str) -> Mapping[str, object]:
     """Extracts available stream formats for a given media URL.
 
     Args:
@@ -290,14 +317,18 @@ def fetch_formats(url: str) -> Mapping[str, object]:
         "quiet": True,
         "no_warnings": True,
     }
-    with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
-        info = ydl.extract_info(url, download=False)
-    if isinstance(info, dict):
-        return info
-    raise ValueError("yt-dlp returned an unexpected metadata type")
+
+    def _extract() -> Mapping[str, object]:
+        with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
+            info = ydl.extract_info(url, download=False)
+        if isinstance(info, dict):
+            return info
+        raise ValueError("yt-dlp returned an unexpected metadata type")
+
+    return await asyncio.to_thread(_extract)
 
 
-def download_video(
+async def download_video(
     url: str,
     format_id: str,
     is_audio: bool,
@@ -334,7 +365,7 @@ def download_video(
     }
 
     # Use aria2c as external downloader when available for faster downloads.
-    if shutil.which("aria2c"):
+    if await asyncio.to_thread(shutil.which, "aria2c"):
         options["external_downloader"] = "aria2c"
 
     if is_audio:
@@ -374,122 +405,140 @@ def download_video(
 
         options["progress_hooks"] = [_progress_hook]
 
-    with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
-        info = ydl.extract_info(url, download=True)
-        file_path = ydl.prepare_filename(info)
+    def _run_ytdlp() -> tuple[dict[str, object], str]:
+        """Runs yt-dlp extract_info synchronously in a thread.
 
-        # Prefer the filepath reported by yt-dlp's requested_downloads over
-        # the template prediction.  Postprocessors (remuxer, audio extractor)
-        # may write a file with a different extension than prepare_filename
-        # returns (which reflects the *original* format, not the final output).
-        _requested = info.get("requested_downloads")
-        if isinstance(_requested, list) and _requested:
-            _first = _requested[-1]
-            if isinstance(_first, dict):
-                _actual = _first.get("filepath")
-                if isinstance(_actual, str) and os.path.exists(_actual):
-                    file_path = _actual
+        Returns:
+            Tuple of (info dict, predicted file path).
+        """
+        with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
+            info = ydl.extract_info(url, download=True)
+            file_path = ydl.prepare_filename(info)
+            return (dict(info), file_path)
 
-        if is_audio:
-            if convert_to_mp3:
-                # After FFmpegExtractAudio the extension is always .mp3
-                # regardless of the original container — resolve explicitly.
-                base_path = os.path.splitext(file_path)[0]
-                mp3_path = base_path + ".mp3"
-                if os.path.exists(mp3_path):
-                    file_path = mp3_path
-                else:
-                    file_path = (
-                        _find_file_by_extensions(base_path, _AUDIO_EXTENSIONS)
-                        or file_path
-                    )
-            elif not os.path.exists(file_path):
-                # Native container — locate the file yt-dlp actually wrote.
-                logger.warning(
-                    "Expected audio file not found: %s; scanning for alternatives",
-                    file_path,
-                )
-                base_path = os.path.splitext(file_path)[0]
+    info, file_path = await asyncio.to_thread(_run_ytdlp)
+
+    # Prefer the filepath reported by yt-dlp's requested_downloads over
+    # the template prediction.  Postprocessors (remuxer, audio extractor)
+    # may write a file with a different extension than prepare_filename
+    # returns (which reflects the *original* format, not the final output).
+    _requested = info.get("requested_downloads")
+    if isinstance(_requested, list) and _requested:
+        _first = _requested[-1]
+        if isinstance(_first, dict):
+            _actual = _first.get("filepath")
+            if isinstance(_actual, str) and await aiofiles.os.path.exists(
+                _actual,
+            ):
+                file_path = _actual
+
+    if is_audio:
+        if convert_to_mp3:
+            # After FFmpegExtractAudio the extension is always .mp3
+            # regardless of the original container — resolve explicitly.
+            base_path = os.path.splitext(file_path)[0]
+            mp3_path = base_path + ".mp3"
+            if await aiofiles.os.path.exists(mp3_path):
+                file_path = mp3_path
+            else:
                 file_path = (
-                    _find_file_by_extensions(base_path, _AUDIO_EXTENSIONS) or file_path
+                    await _find_file_by_extensions(
+                        base_path,
+                        _AUDIO_EXTENSIONS,
+                    )
+                    or file_path
                 )
-        elif not os.path.exists(file_path):
+        elif not await aiofiles.os.path.exists(file_path):
+            # Native container — locate the file yt-dlp actually wrote.
             logger.warning(
-                "Expected video file not found: %s; scanning for alternatives",
+                "Expected audio file not found: %s; scanning for alternatives",
                 file_path,
             )
             base_path = os.path.splitext(file_path)[0]
             file_path = (
-                _find_file_by_extensions(base_path, _VIDEO_EXTENSIONS) or file_path
+                await _find_file_by_extensions(
+                    base_path,
+                    _AUDIO_EXTENSIONS,
+                )
+                or file_path
             )
-
-        # Guard against path-traversal: ensure the resolved path stays inside
-        # the downloads directory.
-        resolved = Path(file_path).resolve()
-        if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
-            raise OSError(f"Resolved file path escapes downloads directory: {resolved}")
-
-        title = str(info.get("title", "Unknown Media"))
-        ext = os.path.splitext(str(resolved))[1].lstrip(".")
-
-        # Extract duration / width / height from yt-dlp info.
-        raw_duration = info.get("duration")
-        duration: int | None = (
-            int(raw_duration) if isinstance(raw_duration, (int, float)) else None
+    elif not await aiofiles.os.path.exists(file_path):
+        logger.warning(
+            "Expected video file not found: %s; scanning for alternatives",
+            file_path,
         )
-        raw_width = info.get("width")
-        width: int | None = raw_width if isinstance(raw_width, int) else None
-        raw_height = info.get("height")
-        height: int | None = raw_height if isinstance(raw_height, int) else None
-
-        # Fill any remaining gaps with ffprobe.
-        if duration is None or width is None or height is None:
-            probe = _ffprobe_metadata(str(resolved))
-            if duration is None:
-                duration = probe["duration"]
-            if width is None:
-                width = probe["width"]
-            if height is None:
-                height = probe["height"]
-
-        # performer: artist → uploader → channel
-        raw_artist = info.get("artist")
-        raw_uploader = info.get("uploader")
-        raw_channel = info.get("channel")
-        performer: str | None = (
-            str(raw_artist)
-            if isinstance(raw_artist, str)
-            else str(raw_uploader)
-            if isinstance(raw_uploader, str)
-            else str(raw_channel)
-            if isinstance(raw_channel, str)
-            else None
+        base_path = os.path.splitext(file_path)[0]
+        file_path = (
+            await _find_file_by_extensions(base_path, _VIDEO_EXTENSIONS) or file_path
         )
 
-        # track_title: track → title
-        raw_track = info.get("track")
-        track_title: str | None = (
-            str(raw_track) if isinstance(raw_track, str) else title
+    # Guard against path-traversal: ensure the resolved path stays inside
+    # the downloads directory.
+    resolved = Path(file_path).resolve()
+    if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
+        raise OSError(
+            f"Resolved file path escapes downloads directory: {resolved}",
         )
 
-        # Locate + convert the yt-dlp-written thumbnail.
-        thumbnail_path = _process_thumbnail(str(resolved))
+    title = str(info.get("title", "Unknown Media"))
+    ext = os.path.splitext(str(resolved))[1].lstrip(".")
 
-        result: DownloadResult = {
-            "file_path": str(resolved),
-            "title": title,
-            "ext": ext,
-            "duration": duration,
-            "width": width,
-            "height": height,
-            "performer": performer,
-            "track_title": track_title,
-            "thumbnail_path": thumbnail_path,
-        }
-        return result
+    # Extract duration / width / height from yt-dlp info.
+    raw_duration = info.get("duration")
+    duration: int | None = (
+        int(raw_duration) if isinstance(raw_duration, (int, float)) else None
+    )
+    raw_width = info.get("width")
+    width: int | None = raw_width if isinstance(raw_width, int) else None
+    raw_height = info.get("height")
+    height: int | None = raw_height if isinstance(raw_height, int) else None
+
+    # Fill any remaining gaps with ffprobe.
+    if duration is None or width is None or height is None:
+        probe = await _ffprobe_metadata(str(resolved))
+        if duration is None:
+            duration = probe["duration"]
+        if width is None:
+            width = probe["width"]
+        if height is None:
+            height = probe["height"]
+
+    # performer: artist → uploader → channel
+    raw_artist = info.get("artist")
+    raw_uploader = info.get("uploader")
+    raw_channel = info.get("channel")
+    performer: str | None = (
+        str(raw_artist)
+        if isinstance(raw_artist, str)
+        else str(raw_uploader)
+        if isinstance(raw_uploader, str)
+        else str(raw_channel)
+        if isinstance(raw_channel, str)
+        else None
+    )
+
+    # track_title: track → title
+    raw_track = info.get("track")
+    track_title: str | None = str(raw_track) if isinstance(raw_track, str) else title
+
+    # Locate + convert the yt-dlp-written thumbnail.
+    thumbnail_path = await _process_thumbnail(str(resolved))
+
+    result: DownloadResult = {
+        "file_path": str(resolved),
+        "title": title,
+        "ext": ext,
+        "duration": duration,
+        "width": width,
+        "height": height,
+        "performer": performer,
+        "track_title": track_title,
+        "thumbnail_path": thumbnail_path,
+    }
+    return result
 
 
-def fetch_search_results(query: str) -> Mapping[str, object]:
+async def fetch_search_results(query: str) -> Mapping[str, object]:
     """Searches YouTube and returns result metadata.
 
     Args:
@@ -506,11 +555,15 @@ def fetch_search_results(query: str) -> Mapping[str, object]:
         "quiet": True,
         "no_warnings": True,
     }
-    with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
-        info = ydl.extract_info(f"ytsearch10:{query}", download=False)
-    if isinstance(info, dict):
-        return info
-    raise ValueError("yt-dlp returned an unexpected search payload type")
+
+    def _search() -> dict[str, object]:
+        with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
+            info = ydl.extract_info(f"ytsearch10:{query}", download=False)
+        if isinstance(info, dict):
+            return dict(info)
+        raise ValueError("yt-dlp returned an unexpected search payload type")
+
+    return await asyncio.to_thread(_search)
 
 
 # ---------------------------------------------------------------------------

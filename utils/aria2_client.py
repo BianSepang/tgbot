@@ -4,7 +4,6 @@ import asyncio
 import logging
 import os
 import shutil
-import subprocess
 import time
 import xmlrpc.client
 from dataclasses import dataclass, field
@@ -22,7 +21,7 @@ ARIA2_AVAILABLE: bool = False
 """Set to ``True`` after the aria2c daemon starts successfully."""
 
 _RPC_URL: str = "http://localhost:6800/rpc"
-_process: subprocess.Popen[bytes] | None = None
+_process: asyncio.subprocess.Process | None = None
 
 
 def is_available() -> bool:
@@ -36,7 +35,7 @@ def is_available() -> bool:
     """
     if not ARIA2_AVAILABLE:
         return False
-    if _process is not None and _process.poll() is not None:
+    if _process is not None and _process.returncode is not None:
         return False
     return True
 
@@ -46,7 +45,7 @@ def is_available() -> bool:
 # ---------------------------------------------------------------------------
 
 
-def start_daemon() -> None:
+async def start_daemon() -> None:
     """Starts the aria2c RPC daemon if the binary is available.
 
     Looks up ``aria2c`` via ``shutil.which``.  When the binary is absent
@@ -61,7 +60,7 @@ def start_daemon() -> None:
     """
     global _process, ARIA2_AVAILABLE  # noqa: PLW0603
 
-    aria2c_bin = shutil.which("aria2c")
+    aria2c_bin = await asyncio.to_thread(shutil.which, "aria2c")
     if aria2c_bin is None:
         logger.warning(
             "aria2c binary not found on PATH. /download command will be unavailable."
@@ -70,22 +69,20 @@ def start_daemon() -> None:
         return
 
     downloads_dir = os.path.join(os.getcwd(), "downloads")
-    os.makedirs(downloads_dir, exist_ok=True)
+    await asyncio.to_thread(os.makedirs, downloads_dir, exist_ok=True)
 
     try:
-        _process = subprocess.Popen(
-            [
-                aria2c_bin,
-                "--enable-rpc=true",
-                "--rpc-listen-all=false",
-                "--rpc-listen-port=6800",
-                f"--dir={downloads_dir}",
-                "--allow-overwrite=true",
-                "--auto-file-renaming=true",
-                "--quiet=true",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        _process = await asyncio.create_subprocess_exec(
+            aria2c_bin,
+            "--enable-rpc=true",
+            "--rpc-listen-all=false",
+            "--rpc-listen-port=6800",
+            f"--dir={downloads_dir}",
+            "--allow-overwrite=true",
+            "--auto-file-renaming=true",
+            "--quiet=true",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
         )
     except OSError as exc:
         logger.error("Failed to start aria2c daemon: %s", exc)
@@ -93,22 +90,23 @@ def start_daemon() -> None:
         return
 
     # Verify the RPC endpoint is reachable (retry a few times).
-    proxy = xmlrpc.client.ServerProxy(_RPC_URL)
     for attempt in range(1, 6):
         try:
-            proxy.aria2.getVersion()
+            await asyncio.to_thread(
+                lambda: xmlrpc.client.ServerProxy(_RPC_URL).aria2.getVersion()
+            )
             ARIA2_AVAILABLE = True
             logger.info("aria2c daemon started on port 6800 (pid=%d)", _process.pid)
             return
         except (ConnectionRefusedError, OSError):
-            time.sleep(0.4 * attempt)
+            await asyncio.sleep(0.4 * attempt)
 
     logger.error("aria2c process started but RPC is unreachable after retries.")
-    stop_daemon()
+    await stop_daemon()
     ARIA2_AVAILABLE = False
 
 
-def stop_daemon() -> None:
+async def stop_daemon() -> None:
     """Terminates the aria2c subprocess if it is running.
 
     Returns:
@@ -119,12 +117,12 @@ def stop_daemon() -> None:
     if _process is not None:
         try:
             _process.terminate()
-            _process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+            await asyncio.wait_for(_process.wait(), timeout=5)
+        except asyncio.TimeoutError:
             _process.kill()
             try:
-                _process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
+                await asyncio.wait_for(_process.wait(), timeout=3)
+            except asyncio.TimeoutError:
                 logger.warning(
                     "aria2c process (pid=%d) did not exit after SIGKILL",
                     _process.pid,
@@ -308,8 +306,8 @@ async def health_check() -> bool:
     except (asyncio.TimeoutError, ConnectionRefusedError, OSError):
         logger.warning("aria2c health check failed; attempting restart...")
 
-    await asyncio.to_thread(stop_daemon)
-    await asyncio.to_thread(start_daemon)
+    await stop_daemon()
+    await start_daemon()
     return ARIA2_AVAILABLE
 
 
@@ -504,8 +502,7 @@ def build_status_text(state: ChatDownloadState) -> str:
                         el_text = "—"
 
                     size_line = (
-                        f"   **Size:** {format_size(uploaded)}"
-                        f" / {format_size(total)}"
+                        f"   **Size:** {format_size(uploaded)} / {format_size(total)}"
                         if total > 0
                         else f"   **Uploaded:** {format_size(uploaded)}"
                     )

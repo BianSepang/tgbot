@@ -1,7 +1,5 @@
 """Custom reusable message filters for bot handlers."""
 
-import asyncio
-
 from pyrogram import filters
 from pyrogram.filters import Filter
 from pyrogram.types import CallbackQuery, Message
@@ -47,10 +45,6 @@ def enabled_filter(command: str, plugin: str) -> Filter:
     async def _enabled_check(_: object, __: object, ___: object) -> bool:
         from utils.state_db import is_command_enabled, is_plugin_enabled
 
-        # Offload blocking SQLite reads to a thread-pool worker so the
-        # asyncio event loop is never stalled by I/O on every message.
-        return await asyncio.to_thread(
-            lambda: is_command_enabled(command) and is_plugin_enabled(plugin)
-        )
+        return await is_command_enabled(command) and await is_plugin_enabled(plugin)
 
     return filters.create(_enabled_check)  # type: ignore[return-value]

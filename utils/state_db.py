@@ -1,18 +1,21 @@
-"""SQLite-backed persistence layer for command/plugin enabled state."""
+"""SQLite-backed persistence layer for command/plugin enabled state.
+
+Uses ``aiosqlite`` for fully non-blocking database access so the asyncio
+event loop is never stalled by I/O.
+"""
 
 import logging
-import sqlite3
-import threading
 from pathlib import Path
+
+import aiosqlite
 
 from utils.help_registry import PLUGIN_COMMANDS_MAP
 
 logger = logging.getLogger(__name__)
 
 _DB_PATH = Path(__file__).parent.parent / "bot_state.db"
-# Per-thread storage so that asyncio.to_thread workers each get their own
-# sqlite3.Connection (thread-safe without an explicit lock).
-_local: threading.local = threading.local()
+
+_conn: aiosqlite.Connection | None = None
 
 PROTECTED_COMMANDS: frozenset[str] = frozenset(
     {
@@ -27,22 +30,33 @@ PROTECTED_COMMANDS: frozenset[str] = frozenset(
 )
 
 
-def _get_conn() -> sqlite3.Connection:
-    """Returns a per-thread SQLite connection, opening it lazily on first call.
-
-    Each thread (including ``asyncio.to_thread`` workers) receives its own
-    independent connection, ensuring thread-safe concurrent access without
-    an explicit lock.
+async def _get_conn() -> aiosqlite.Connection:
+    """Returns the module-level aiosqlite connection, opening it lazily.
 
     Returns:
-        The per-thread SQLite connection.
+        The shared ``aiosqlite.Connection`` instance.
     """
-    if not hasattr(_local, "conn"):
-        _local.conn = sqlite3.connect(_DB_PATH)
-    return _local.conn  # type: ignore[return-value]
+    global _conn  # noqa: PLW0603
+    if _conn is None:
+        _conn = await aiosqlite.connect(_DB_PATH)
+    return _conn
 
 
-def init_db() -> None:
+async def close_db() -> None:
+    """Closes the shared aiosqlite connection and resets module state.
+
+    Safe to call even if the connection was never opened.
+
+    Returns:
+        None
+    """
+    global _conn  # noqa: PLW0603
+    if _conn is not None:
+        await _conn.close()
+        _conn = None
+
+
+async def init_db() -> None:
     """Initialises the SQLite database and creates required tables if absent.
 
     Must be called once at bot startup, before any plugin handlers run.
@@ -50,22 +64,22 @@ def init_db() -> None:
     Returns:
         None
     """
-    conn = _get_conn()
-    conn.execute(
+    conn = await _get_conn()
+    await conn.execute(
         """
         CREATE TABLE IF NOT EXISTS disabled_commands (
             command TEXT PRIMARY KEY
         )
         """
     )
-    conn.execute(
+    await conn.execute(
         """
         CREATE TABLE IF NOT EXISTS disabled_plugins (
             plugin TEXT PRIMARY KEY
         )
         """
     )
-    conn.commit()
+    await conn.commit()
 
 
 def _is_plugin_all_protected(plugin: str) -> bool:
@@ -89,7 +103,7 @@ def _is_plugin_all_protected(plugin: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def is_command_enabled(command: str) -> bool:
+async def is_command_enabled(command: str) -> bool:
     """Checks whether a command is currently enabled.
 
     Protected commands always return True regardless of database state.
@@ -103,13 +117,14 @@ def is_command_enabled(command: str) -> bool:
     if command in PROTECTED_COMMANDS:
         return True
     try:
-        conn = _get_conn()
-        row = conn.execute(
+        conn = await _get_conn()
+        async with conn.execute(
             "SELECT 1 FROM disabled_commands WHERE command = ?",
             (command,),
-        ).fetchone()
+        ) as cursor:
+            row = await cursor.fetchone()
         return row is None
-    except sqlite3.DatabaseError:
+    except Exception:
         logger.exception(
             "DB read failed for is_command_enabled(%r); defaulting to True",
             command,
@@ -117,7 +132,7 @@ def is_command_enabled(command: str) -> bool:
         return True
 
 
-def disable_command(command: str) -> None:
+async def disable_command(command: str) -> None:
     """Disables a command globally.
 
     Silently no-ops if the command is in PROTECTED_COMMANDS.
@@ -130,15 +145,15 @@ def disable_command(command: str) -> None:
     """
     if command in PROTECTED_COMMANDS:
         return
-    conn = _get_conn()
-    conn.execute(
+    conn = await _get_conn()
+    await conn.execute(
         "INSERT OR IGNORE INTO disabled_commands (command) VALUES (?)",
         (command,),
     )
-    conn.commit()
+    await conn.commit()
 
 
-def enable_command(command: str) -> None:
+async def enable_command(command: str) -> None:
     """Re-enables a previously disabled command.
 
     Args:
@@ -147,12 +162,12 @@ def enable_command(command: str) -> None:
     Returns:
         None
     """
-    conn = _get_conn()
-    conn.execute(
+    conn = await _get_conn()
+    await conn.execute(
         "DELETE FROM disabled_commands WHERE command = ?",
         (command,),
     )
-    conn.commit()
+    await conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +175,7 @@ def enable_command(command: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def is_plugin_enabled(plugin: str) -> bool:
+async def is_plugin_enabled(plugin: str) -> bool:
     """Checks whether a plugin is currently enabled.
 
     Plugins whose entire command set is protected always return True.
@@ -174,13 +189,14 @@ def is_plugin_enabled(plugin: str) -> bool:
     if _is_plugin_all_protected(plugin):
         return True
     try:
-        conn = _get_conn()
-        row = conn.execute(
+        conn = await _get_conn()
+        async with conn.execute(
             "SELECT 1 FROM disabled_plugins WHERE plugin = ?",
             (plugin,),
-        ).fetchone()
+        ) as cursor:
+            row = await cursor.fetchone()
         return row is None
-    except sqlite3.DatabaseError:
+    except Exception:
         logger.exception(
             "DB read failed for is_plugin_enabled(%r); defaulting to True",
             plugin,
@@ -188,7 +204,7 @@ def is_plugin_enabled(plugin: str) -> bool:
         return True
 
 
-def disable_plugin(plugin: str) -> None:
+async def disable_plugin(plugin: str) -> None:
     """Disables an entire plugin globally.
 
     Silently no-ops if every command in the plugin is protected.
@@ -201,15 +217,15 @@ def disable_plugin(plugin: str) -> None:
     """
     if _is_plugin_all_protected(plugin):
         return
-    conn = _get_conn()
-    conn.execute(
+    conn = await _get_conn()
+    await conn.execute(
         "INSERT OR IGNORE INTO disabled_plugins (plugin) VALUES (?)",
         (plugin,),
     )
-    conn.commit()
+    await conn.commit()
 
 
-def enable_plugin(plugin: str) -> None:
+async def enable_plugin(plugin: str) -> None:
     """Re-enables a previously disabled plugin.
 
     Args:
@@ -218,12 +234,12 @@ def enable_plugin(plugin: str) -> None:
     Returns:
         None
     """
-    conn = _get_conn()
-    conn.execute(
+    conn = await _get_conn()
+    await conn.execute(
         "DELETE FROM disabled_plugins WHERE plugin = ?",
         (plugin,),
     )
-    conn.commit()
+    await conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -231,23 +247,29 @@ def enable_plugin(plugin: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def get_all_disabled_commands() -> list[str]:
+async def get_all_disabled_commands() -> list[str]:
     """Returns all currently disabled command names.
 
     Returns:
         List of disabled command name strings.
     """
-    conn = _get_conn()
-    rows = conn.execute("SELECT command FROM disabled_commands").fetchall()
+    conn = await _get_conn()
+    async with conn.execute(
+        "SELECT command FROM disabled_commands",
+    ) as cursor:
+        rows = await cursor.fetchall()
     return [row[0] for row in rows]
 
 
-def get_all_disabled_plugins() -> list[str]:
+async def get_all_disabled_plugins() -> list[str]:
     """Returns all currently disabled plugin keys.
 
     Returns:
         List of disabled plugin key strings.
     """
-    conn = _get_conn()
-    rows = conn.execute("SELECT plugin FROM disabled_plugins").fetchall()
+    conn = await _get_conn()
+    async with conn.execute(
+        "SELECT plugin FROM disabled_plugins",
+    ) as cursor:
+        rows = await cursor.fetchall()
     return [row[0] for row in rows]

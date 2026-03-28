@@ -3,11 +3,11 @@
 import asyncio
 import logging
 import math
-import os
 import time
 from pathlib import Path
 from typing import Literal, TypedDict
 
+import aiofiles.os
 from pyrogram.errors import FloodWait, RPCError
 from pyrogram.types import Message
 
@@ -248,7 +248,7 @@ async def safe_edit_status_message(message: Message, text: str) -> None:
         pass
 
 
-def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:
+async def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:
     """Removes a file from disk, logging the outcome.
 
     Silently succeeds when the file does not exist.
@@ -261,7 +261,7 @@ def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:
         None
     """
     try:
-        os.remove(path)
+        await aiofiles.os.remove(path)
         file_logger.info("Cleaned up file: %s", path)
     except FileNotFoundError:
         pass

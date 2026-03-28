@@ -221,8 +221,8 @@ async def plugins_status_command(client: Client, message: Message) -> None:
         await message.reply_text("No plugins registered.")
         return
 
-    disabled_plugins_set = set(get_all_disabled_plugins())
-    disabled_commands_set = set(get_all_disabled_commands())
+    disabled_plugins_set = set(await get_all_disabled_plugins())
+    disabled_commands_set = set(await get_all_disabled_commands())
 
     lines: list[str] = ["📦 **Plugin Status**\n"]
 
