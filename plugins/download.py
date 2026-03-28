@@ -407,15 +407,16 @@ async def download_command(client: Client, message: Message) -> None:
 @command(
     "cancel",
     category="Media",
-    description="Cancel an active download. Use /cancel <gid>",
+    description="Cancel an active download. Use /cancel <gid> or /cancel all",
     plugin="download",
-    usage="<gid>",
+    usage="<gid|all>",
 )
 async def cancel_command(client: Client, message: Message) -> None:
-    """Cancels an active aria2c download by GID.
+    """Cancels one or all active aria2c downloads.
 
-    Requires a GID argument (visible in the download status message).
-    Only the download owner or an admin may cancel a download.
+    Accepts a full or partial GID (prefix match against active entries) or
+    the keyword ``all`` to cancel every download the user owns.  Admins may
+    cancel any download.
 
     Args:
         client: Active bot client.
@@ -432,7 +433,7 @@ async def cancel_command(client: Client, message: Message) -> None:
 
     if len(message.command) < 2:
         await message.reply_text(
-            "**Usage:** `/cancel <gid>`\n\n"
+            "**Usage:** `/cancel <gid>` or `/cancel all`\n\n"
             "The GID is shown in the download status message.",
         )
         return
@@ -441,25 +442,98 @@ async def cancel_command(client: Client, message: Message) -> None:
     state = get_chat_state(chat_id)
     user_id = message.from_user.id if message.from_user else 0
     is_admin = user_id in ADMIN_IDS
-    gid = message.command[1]
+    arg = message.command[1]
 
+    # --- /cancel all ---
+    if arg.lower() == "all":
+        await _cancel_all(client, message, chat_id, state, user_id, is_admin)
+        return
+
+    # --- /cancel <gid> (prefix match) ---
     async with state.lock:
-        entry = state.entries.get(gid)
-        if entry is None:
+        matches = [
+            (full_gid, entry)
+            for full_gid, entry in state.entries.items()
+            if full_gid.startswith(arg)
+        ]
+
+        if not matches:
             await message.reply_text(
-                f"❌ No active download with GID `{gid}` in this chat."
+                f"❌ No active download with GID `{arg}` in this chat."
             )
             return
-        if entry["user_id"] != user_id and not is_admin:
-            await message.reply_text("❌ You can only cancel your own downloads.")
+
+        if len(matches) > 1:
+            lines = "\n".join(
+                f"• `{g[:8]}` — {e['filename']}" for g, e in matches
+            )
+            await message.reply_text(
+                f"⚠️ GID `{arg}` matches **{len(matches)}** downloads."
+                f" Please be more specific:\n\n{lines}"
+            )
             return
 
-    await remove_download(gid)
+        full_gid, entry = matches[0]
+        if entry["user_id"] != user_id and not is_admin:
+            await message.reply_text(
+                "❌ You can only cancel your own downloads."
+            )
+            return
+
+    await remove_download(full_gid)
 
     async with state.lock:
-        if gid in state.entries:
-            state.entries[gid]["status"] = "cancelled"
+        if full_gid in state.entries:
+            state.entries[full_gid]["status"] = "cancelled"
         state.last_edit = 0.0
         await _refresh_status_message(client, chat_id, state)
 
-    await message.reply_text(f"🚫 Download `{gid}` cancelled.")
+    await message.reply_text(f"🚫 Download `{full_gid[:8]}` cancelled.")
+
+
+async def _cancel_all(
+    client: Client,
+    message: Message,
+    chat_id: int,
+    state: ChatDownloadState,
+    user_id: int,
+    is_admin: bool,
+) -> None:
+    """Cancels all downloads in a chat owned by the user (or all if admin).
+
+    Args:
+        client: Active bot client.
+        message: Incoming command message.
+        chat_id: Target chat identifier.
+        state: Per-chat download state.
+        user_id: ID of the requesting user.
+        is_admin: Whether the user is a bot admin.
+
+    Returns:
+        None
+    """
+    async with state.lock:
+        targets = [
+            gid
+            for gid, entry in state.entries.items()
+            if is_admin or entry["user_id"] == user_id
+        ]
+
+    if not targets:
+        await message.reply_text("ℹ️ No active downloads to cancel.")
+        return
+
+    for gid in targets:
+        try:
+            await remove_download(gid)
+        except (TimeoutError, OSError):
+            pass
+
+    async with state.lock:
+        for gid in targets:
+            if gid in state.entries:
+                state.entries[gid]["status"] = "cancelled"
+        state.last_edit = 0.0
+        await _refresh_status_message(client, chat_id, state)
+
+    await message.reply_text(f"🚫 Cancelled {len(targets)} download(s).")
