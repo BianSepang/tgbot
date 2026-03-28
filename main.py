@@ -9,6 +9,7 @@ from types import FrameType
 
 import plugins.admin  # noqa: F401
 import plugins.control  # noqa: F401
+import plugins.download  # noqa: F401
 import plugins.general  # noqa: F401
 import plugins.help  # noqa: F401
 import plugins.ytdl  # noqa: F401
@@ -17,6 +18,7 @@ from core.config import API_ID, API_HASH, BOT_TOKEN
 from core.handler import register_handlers
 from pyrogram import Client
 from pyrogram.enums import ParseMode
+from utils.aria2_client import start_daemon, stop_daemon
 from utils.state_db import init_db
 
 logging.basicConfig(
@@ -48,6 +50,7 @@ def graceful_exit(signum: int, frame: FrameType | None) -> None:
     """
     del frame
     logger.info(f"Received signal {signum}. Shutting down gracefully...")
+    stop_daemon()
     try:
         loop = asyncio.get_running_loop()
         # Use run_coroutine_threadsafe: signal handlers may execute in a
@@ -72,11 +75,14 @@ if __name__ == "__main__":
 
     logger.info("Bot is starting...")
     init_db()
+    start_daemon()
     register_handlers(app)
     try:
         app.run()
     except (OSError, RuntimeError) as err:
         logger.error(f"Bot encountered an error: {err}")
+    finally:
+        stop_daemon()
 
     if getattr(app, "wants_restart", False):
         logger.info("Restart flag detected. Restarting process...")

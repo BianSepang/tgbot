@@ -24,6 +24,7 @@ from utils.download_upload import (
     DownloadStatusState,
     UploadProgressState,
     build_download_status_text,
+    format_duration,
     safe_edit_status_message,
     upload_progress,
 )
@@ -34,7 +35,6 @@ from utils.ytdl_utils import (
     download_video,
     fetch_formats,
     fetch_search_results,
-    format_duration,
     normalize_acodec,
     normalize_vcodec,
     validate_format_id,
@@ -633,7 +633,13 @@ async def _execute_download(
         await safe_edit_status_message(query.message, "📤 **Uploading...**")
         logger.info("[%s] phase=uploading path=%s", short_id, file_path)
 
-        state: UploadProgressState = {"last_update": time.time()}
+        _now = time.time()
+        state: UploadProgressState = {
+            "last_update": _now,
+            "start_time": _now,
+            "last_bytes": 0,
+            "last_tick": _now,
+        }
 
         # Sanitize title for use in file_name: strip path separators.
         safe_title = dl_info["title"].replace("/", "_").replace("\\", "_")
@@ -983,7 +989,8 @@ async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> Non
     title = selected_video.get("title", "Video")
     title_text = title if isinstance(title, str) else "Video"
     duration_text = format_duration(
-        cast(int | float | None, selected_video.get("duration"))
+        cast(int | float | None, selected_video.get("duration")),
+        style="compact",
     )
     channel_value = selected_video.get("channel") or selected_video.get("uploader")
     channel_text = channel_value if isinstance(channel_value, str) else "Unknown"

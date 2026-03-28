@@ -1,8 +1,9 @@
 """Utilities for tracking upload progress in chat."""
 
 import asyncio
+import math
 import time
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from pyrogram.errors import FloodWait, RPCError
 from pyrogram.types import Message
@@ -15,9 +16,12 @@ class UploadProgressState(TypedDict):
     """Stores mutable upload progress metadata."""
 
     last_update: float
+    start_time: float
+    last_bytes: int
+    last_tick: float
 
 
-def _build_progress_bar(
+def build_progress_bar(
     percentage: float,
     width: int = 10,
     *,
@@ -46,13 +50,17 @@ async def upload_progress(
     status_msg: Message,
     state: UploadProgressState,
 ) -> None:
-    """Updates message text with upload percentage and current transfer size.
+    """Updates message text with upload progress, speed, ETA, and elapsed time.
+
+    Mutates *state* to track byte deltas and timing between ticks for
+    instantaneous speed calculation.
 
     Args:
         current: Uploaded bytes so far.
         total: Total bytes expected for upload.
         status_msg: Message to update with progress details.
-        state: Mutable state used for rate-limiting edits.
+        state: Mutable state used for rate-limiting edits and tracking
+            transfer metrics.
 
     Returns:
         None
@@ -62,15 +70,33 @@ async def upload_progress(
         state["last_update"] = now
 
         percentage = current * 100 / total if total else 0
-        current_mb = current / (1024 * 1024)
-        total_mb = total / (1024 * 1024)
-        progress_bar = _build_progress_bar(percentage)
+        progress_bar = build_progress_bar(percentage)
+        elapsed = now - state["start_time"]
 
-        text = (
-            "📤 **Uploading...**\n\n"
-            f"{progress_bar} **{percentage:.1f}%**\n"
-            f"**Size:** {current_mb:.2f} MB / {total_mb:.2f} MB"
-        )
+        # Speed calculation: prefer delta-based, fall back to average.
+        tick_delta = now - state["last_tick"]
+        if tick_delta > 0:
+            speed = (current - state["last_bytes"]) / tick_delta
+        elif elapsed > 0:
+            speed = current / elapsed
+        else:
+            speed = 0.0
+        state["last_bytes"] = current
+        state["last_tick"] = now
+
+        remaining = total - current
+        eta = remaining / speed if speed > 0 else 0.0
+
+        lines = [
+            "📤 **Uploading...**",
+            "",
+            f"{progress_bar} **{percentage:.1f}%**",
+            f"**Size:** {format_size(current)} / {format_size(total)}",
+            f"**Speed:** {format_size(speed)}/s",
+            f"**ETA:** {format_duration(eta, style='compact')}",
+            f"**Elapsed:** {format_duration(elapsed, style='compact')}",
+        ]
+        text = "\n".join(lines)
 
         try:
             await status_msg.edit_text(text)
@@ -92,16 +118,75 @@ class DownloadStatusState(TypedDict):
     eta: float
 
 
-def format_megabytes(value: float) -> str:
-    """Formats a byte count as a megabyte string for display.
+def format_size(value: float) -> str:
+    """Formats a byte count as a human-readable size string.
+
+    Auto-scales to the most readable unit (B, KB, MB, GB).
 
     Args:
         value: Byte count.
 
     Returns:
-        Formatted size string, e.g. ``"12.34 MB"``.
+        Formatted size string, e.g. ``"12.34 MB"`` or ``"1.23 GB"``.
     """
-    return f"{value / (1024 * 1024):.2f} MB"
+    if value < 1024:
+        return f"{value:.0f} B"
+    if value < 1024 * 1024:
+        return f"{value / 1024:.1f} KB"
+    if value < 1024 * 1024 * 1024:
+        return f"{value / (1024 * 1024):.2f} MB"
+    return f"{value / (1024 * 1024 * 1024):.2f} GB"
+
+
+def format_duration(
+    seconds: int | float | None,
+    *,
+    style: Literal["compact", "verbose"] = "verbose",
+) -> str:
+    """Formats a duration as either a compact clock or verbose word string.
+
+    Args:
+        seconds: Duration in seconds, or ``None`` for unknown durations.
+        style: Output format. ``"compact"`` produces ``MM:SS`` or
+            ``HH:MM:SS``. ``"verbose"`` produces human-readable words
+            like ``"3 minutes 47 seconds"``.
+
+    Returns:
+        Formatted duration string.  Fallback is ``"--:--"`` for compact
+        style and ``"Unknown"`` for verbose style when the input is
+        invalid.
+    """
+    if not isinstance(seconds, (int, float)) or seconds < 0:
+        return "--:--" if style == "compact" else "Unknown"
+
+    if style == "compact":
+        if seconds == 0 or not math.isfinite(seconds):
+            return "--:--"
+        total = int(seconds)
+        hrs, remainder = divmod(total, 3600)
+        mins, secs = divmod(remainder, 60)
+        if hrs > 0:
+            return f"{hrs}:{mins:02d}:{secs:02d}"
+        return f"{mins:02d}:{secs:02d}"
+
+    # verbose style
+    total = int(seconds)
+    if total == 0:
+        return "0 seconds"
+    hrs, remainder = divmod(total, 3600)
+    mins, secs = divmod(remainder, 60)
+    parts: list[str] = []
+    if hrs > 0:
+        parts.append(f"{hrs} hour" if hrs == 1 else f"{hrs} hours")
+    if mins > 0:
+        parts.append(
+            f"{mins} minute" if mins == 1 else f"{mins} minutes"
+        )
+    if secs > 0:
+        parts.append(
+            f"{secs} second" if secs == 1 else f"{secs} seconds"
+        )
+    return " ".join(parts)
 
 
 def build_download_status_text(
@@ -120,7 +205,7 @@ def build_download_status_text(
     downloaded = state.get("downloaded_bytes", 0.0)
     total = state.get("total_bytes") or state.get("total_bytes_estimate") or 0.0
     percentage = (downloaded * 100.0 / total) if total > 0 else 0.0
-    progress_bar = _build_progress_bar(percentage)
+    progress_bar = build_progress_bar(percentage)
     speed = state.get("speed", 0.0)
     eta = state.get("eta", 0.0)
 
@@ -133,13 +218,13 @@ def build_download_status_text(
 
     if total > 0:
         lines.append(
-            f"**Size:** {format_megabytes(downloaded)} / {format_megabytes(total)}"
+            f"**Size:** {format_size(downloaded)} / {format_size(total)}"
         )
     else:
-        lines.append(f"**Downloaded:** {format_megabytes(downloaded)}")
+        lines.append(f"**Downloaded:** {format_size(downloaded)}")
 
     if speed > 0:
-        lines.append(f"**Speed:** {format_megabytes(speed)}/s")
+        lines.append(f"**Speed:** {format_size(speed)}/s")
 
     if eta > 0:
         lines.append(f"**ETA:** {int(eta)}s")

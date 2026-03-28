@@ -1,0 +1,499 @@
+"""aria2c RPC daemon lifecycle, async client, and per-chat download state."""
+
+import asyncio
+import logging
+import os
+import shutil
+import subprocess
+import time
+import xmlrpc.client
+from dataclasses import dataclass, field
+from typing import Literal, TypedDict, cast
+
+from pyrogram.types import Message
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Module-level daemon state
+# ---------------------------------------------------------------------------
+
+ARIA2_AVAILABLE: bool = False
+"""Set to ``True`` after the aria2c daemon starts successfully."""
+
+_RPC_URL: str = "http://localhost:6800/rpc"
+_process: subprocess.Popen[bytes] | None = None
+
+
+def is_available() -> bool:
+    """Returns whether the aria2c daemon is currently available.
+
+    Checks both the module-level flag and, when a process handle exists,
+    confirms the subprocess has not exited unexpectedly.
+
+    Returns:
+        bool: ``True`` if aria2c is ready to accept RPC calls.
+    """
+    if not ARIA2_AVAILABLE:
+        return False
+    if _process is not None and _process.poll() is not None:
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Daemon lifecycle
+# ---------------------------------------------------------------------------
+
+
+def start_daemon() -> None:
+    """Starts the aria2c RPC daemon if the binary is available.
+
+    Looks up ``aria2c`` via ``shutil.which``.  When the binary is absent
+    a warning is logged and ``ARIA2_AVAILABLE`` remains ``False``.
+
+    The daemon listens only on localhost (``--rpc-listen-all=false``) to
+    prevent network exposure.  Downloads land in the existing ``downloads/``
+    directory.
+
+    Returns:
+        None
+    """
+    global _process, ARIA2_AVAILABLE  # noqa: PLW0603
+
+    aria2c_bin = shutil.which("aria2c")
+    if aria2c_bin is None:
+        logger.warning(
+            "aria2c binary not found on PATH. "
+            "/download command will be unavailable."
+        )
+        ARIA2_AVAILABLE = False
+        return
+
+    downloads_dir = os.path.join(os.getcwd(), "downloads")
+    os.makedirs(downloads_dir, exist_ok=True)
+
+    try:
+        _process = subprocess.Popen(
+            [
+                aria2c_bin,
+                "--enable-rpc=true",
+                "--rpc-listen-all=false",
+                "--rpc-listen-port=6800",
+                f"--dir={downloads_dir}",
+                "--allow-overwrite=true",
+                "--auto-file-renaming=true",
+                "--quiet=true",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        logger.error("Failed to start aria2c daemon: %s", exc)
+        ARIA2_AVAILABLE = False
+        return
+
+    # Verify the RPC endpoint is reachable (retry a few times).
+    proxy = xmlrpc.client.ServerProxy(_RPC_URL)
+    for attempt in range(1, 6):
+        try:
+            proxy.aria2.getVersion()
+            ARIA2_AVAILABLE = True
+            logger.info(
+                "aria2c daemon started on port 6800 (pid=%d)", _process.pid
+            )
+            return
+        except (ConnectionRefusedError, OSError):
+            time.sleep(0.4 * attempt)
+
+    logger.error(
+        "aria2c process started but RPC is unreachable after retries."
+    )
+    stop_daemon()
+    ARIA2_AVAILABLE = False
+
+
+def stop_daemon() -> None:
+    """Terminates the aria2c subprocess if it is running.
+
+    Returns:
+        None
+    """
+    global _process, ARIA2_AVAILABLE  # noqa: PLW0603
+
+    if _process is not None:
+        try:
+            _process.terminate()
+            _process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            _process.kill()
+        logger.info("aria2c daemon stopped.")
+        _process = None
+    ARIA2_AVAILABLE = False
+
+
+# ---------------------------------------------------------------------------
+# Async RPC helpers (all non-blocking via asyncio.to_thread)
+# ---------------------------------------------------------------------------
+
+
+class Aria2Status(TypedDict, total=False):
+    """Subset of fields returned by ``aria2.tellStatus``."""
+
+    gid: str
+    status: str
+    totalLength: str
+    completedLength: str
+    downloadSpeed: str
+    files: list[dict[str, object]]
+    errorCode: str
+    errorMessage: str
+
+
+def _rpc_proxy() -> xmlrpc.client.ServerProxy:
+    """Returns a fresh XML-RPC proxy for the local aria2c daemon.
+
+    Returns:
+        Configured ``ServerProxy`` instance.
+    """
+    return xmlrpc.client.ServerProxy(_RPC_URL)
+
+
+async def add_uri(url: str) -> str:
+    """Adds a download URI and returns the assigned GID.
+
+    Args:
+        url: HTTP/HTTPS URL to download.
+
+    Returns:
+        The GID string assigned by aria2c.
+    """
+
+    def _call() -> str:
+        proxy = _rpc_proxy()
+        gid = cast(str, proxy.aria2.addUri([url]))
+        return gid
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_call), timeout=10.0)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError("aria2c RPC timed out while adding URI") from exc
+
+
+async def remove_download(gid: str) -> None:
+    """Removes or force-removes a download by GID.
+
+    Tries a graceful ``aria2.remove`` first, falling back to
+    ``aria2.forceRemove`` if the download is still active.
+
+    Args:
+        gid: Download GID to cancel.
+
+    Returns:
+        None
+    """
+
+    def _call() -> None:
+        proxy = _rpc_proxy()
+        try:
+            proxy.aria2.remove(gid)
+        except xmlrpc.client.Fault:
+            try:
+                proxy.aria2.forceRemove(gid)
+            except xmlrpc.client.Fault:
+                pass
+
+    try:
+        await asyncio.wait_for(asyncio.to_thread(_call), timeout=10.0)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(
+            "aria2c RPC timed out while cancelling download"
+        ) from exc
+
+
+async def tell_status(gid: str) -> Aria2Status:
+    """Queries the current status of a download.
+
+    Args:
+        gid: Download GID.
+
+    Returns:
+        ``Aria2Status`` dict with progress fields.
+    """
+
+    def _call() -> Aria2Status:
+        proxy = _rpc_proxy()
+        raw = cast(dict[str, object], proxy.aria2.tellStatus(gid))
+        files_raw = raw.get("files", [])
+        files = cast(list[dict[str, object]], files_raw)
+        return Aria2Status(
+            gid=str(raw.get("gid", "")),
+            status=str(raw.get("status", "")),
+            totalLength=str(raw.get("totalLength", "0")),
+            completedLength=str(raw.get("completedLength", "0")),
+            downloadSpeed=str(raw.get("downloadSpeed", "0")),
+            files=files,
+            errorCode=str(raw.get("errorCode", "")),
+            errorMessage=str(raw.get("errorMessage", "")),
+        )
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_call), timeout=5.0)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(
+            f"aria2c RPC timed out while querying status for {gid}"
+        ) from exc
+
+
+async def tell_active() -> list[Aria2Status]:
+    """Returns status dicts for all currently active downloads.
+
+    Returns:
+        List of ``Aria2Status`` dicts.
+    """
+
+    def _call() -> list[Aria2Status]:
+        proxy = _rpc_proxy()
+        raw_list = cast(
+            list[dict[str, object]], proxy.aria2.tellActive()
+        )
+        results: list[Aria2Status] = []
+        for raw in raw_list:
+            files_raw = raw.get("files", [])
+            files = cast(list[dict[str, object]], files_raw)
+            results.append(
+                Aria2Status(
+                    gid=str(raw.get("gid", "")),
+                    status=str(raw.get("status", "")),
+                    totalLength=str(raw.get("totalLength", "0")),
+                    completedLength=str(raw.get("completedLength", "0")),
+                    downloadSpeed=str(raw.get("downloadSpeed", "0")),
+                    files=files,
+                    errorCode=str(raw.get("errorCode", "")),
+                    errorMessage=str(raw.get("errorMessage", "")),
+                ),
+            )
+        return results
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_call), timeout=5.0)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(
+            "aria2c RPC timed out while querying active downloads"
+        ) from exc
+
+
+async def health_check() -> bool:
+    """Performs a live RPC health check and restarts the daemon if needed.
+
+    Calls ``aria2.getVersion()`` over RPC with a short timeout.  On failure,
+    attempts a clean restart (``stop_daemon`` then ``start_daemon``).
+
+    Returns:
+        bool: ``True`` if the daemon is healthy or successfully restarted,
+        ``False`` if the daemon is unavailable after the restart attempt.
+    """
+
+    def _call() -> None:
+        _rpc_proxy().aria2.getVersion()
+
+    try:
+        await asyncio.wait_for(asyncio.to_thread(_call), timeout=5.0)
+        return True
+    except (asyncio.TimeoutError, ConnectionRefusedError, OSError):
+        logger.warning("aria2c health check failed; attempting restart...")
+
+    await asyncio.to_thread(stop_daemon)
+    await asyncio.to_thread(start_daemon)
+    return ARIA2_AVAILABLE
+
+
+# ---------------------------------------------------------------------------
+# Per-chat download state
+# ---------------------------------------------------------------------------
+
+type EntryStatus = Literal[
+    "pending",
+    "downloading",
+    "uploading",
+    "complete",
+    "error",
+    "cancelled",
+]
+
+
+class DownloadEntry(TypedDict):
+    """Tracks a single aria2c download within a chat."""
+
+    gid: str
+    url: str
+    user_id: int
+    status: EntryStatus
+    filename: str
+    progress_pct: float
+    speed: float
+    error_msg: str
+    started_at: float
+    total_bytes: float
+    downloaded_bytes: float
+
+
+@dataclass
+class ChatDownloadState:
+    """Manages all active downloads and the consolidated status message for a chat."""
+
+    status_message: Message | None = None
+    entries: dict[str, DownloadEntry] = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_edit: float = 0.0
+
+
+_chat_states: dict[int, ChatDownloadState] = {}
+
+
+def get_chat_state(chat_id: int) -> ChatDownloadState:
+    """Returns or creates the download state for a chat.
+
+    Args:
+        chat_id: Telegram chat identifier.
+
+    Returns:
+        The ``ChatDownloadState`` for the given chat.
+    """
+    if chat_id not in _chat_states:
+        _chat_states[chat_id] = ChatDownloadState()
+    return _chat_states[chat_id]
+
+
+def _format_eta(speed: float, remaining: float) -> str:
+    """Estimates time remaining and formats it as a human-readable string.
+
+    Args:
+        speed: Current download speed in bytes per second.
+        remaining: Remaining bytes to download.
+
+    Returns:
+        Human-readable ETA string, e.g. ``"~25s"`` or ``"~2m 30s"``.
+    """
+    if speed <= 0 or remaining <= 0:
+        return "unknown"
+    eta_secs = int(remaining / speed)
+    if eta_secs < 60:
+        return f"~{eta_secs}s"
+    if eta_secs < 3600:
+        mins, secs = divmod(eta_secs, 60)
+        return f"~{mins}m {secs}s"
+    hours, remainder = divmod(eta_secs, 3600)
+    mins = remainder // 60
+    return f"~{hours}h {mins}m"
+
+
+def _format_elapsed(started_at: float) -> str:
+    """Formats elapsed wall-clock time since a download started.
+
+    Args:
+        started_at: ``time.time()`` timestamp when the download began.
+
+    Returns:
+        Human-readable elapsed string, or ``"—"`` if not started.
+    """
+    if started_at <= 0:
+        return "—"
+    elapsed = int(time.time() - started_at)
+    if elapsed < 0:
+        return "—"
+    if elapsed < 60:
+        return f"~{elapsed}s"
+    if elapsed < 3600:
+        mins, secs = divmod(elapsed, 60)
+        return f"~{mins}m {secs}s"
+    hours, remainder = divmod(elapsed, 3600)
+    mins = remainder // 60
+    return f"~{hours}h {mins}m"
+
+
+def build_status_text(state: ChatDownloadState) -> str:
+    """Renders a detailed multi-line block per download in a chat.
+
+    Each entry shows GID, status, progress bar, size, speed, ETA, and
+    elapsed time where applicable.
+
+    Args:
+        state: Chat download state containing entries to render.
+
+    Returns:
+        Markdown text suitable for a Telegram status message.
+    """
+    from utils.download_upload import build_progress_bar, format_size
+
+    if not state.entries:
+        return "📋 **Downloads** — no active downloads."
+
+    blocks: list[str] = ["📋 **Downloads**"]
+    for idx, entry in enumerate(state.entries.values(), start=1):
+        status = entry["status"]
+        filename = entry["filename"] or "unknown"
+        display_name = filename[:40] + "…" if len(filename) > 40 else filename
+        gid_short = entry["gid"][:8]
+
+        match status:
+            case "pending":
+                blocks.append(
+                    f"{idx}. `{display_name}`\n"
+                    f"   **GID:** `{gid_short}` | **Status:** ⏳ Queued"
+                )
+            case "downloading":
+                pct = entry["progress_pct"]
+                bar = build_progress_bar(pct)
+                total = entry["total_bytes"]
+                downloaded = entry["downloaded_bytes"]
+                speed = entry["speed"]
+                remaining = total - downloaded if total > 0 else 0.0
+                eta_text = _format_eta(speed, remaining)
+                elapsed_text = _format_elapsed(entry["started_at"])
+
+                size_line = (
+                    f"   **Size:** {format_size(downloaded)} / {format_size(total)}"
+                    if total > 0
+                    else f"   **Downloaded:** {format_size(downloaded)}"
+                )
+                speed_text = (
+                    f" | **Speed:** {format_size(speed)}/s" if speed > 0 else ""
+                )
+
+                blocks.append(
+                    f"{idx}. `{display_name}`\n"
+                    f"   **GID:** `{gid_short}` | **Status:** Downloading\n"
+                    f"   {bar} **{pct:.1f}%**\n"
+                    f"{size_line}{speed_text}\n"
+                    f"   **ETA:** {eta_text} | **Elapsed:** {elapsed_text}"
+                )
+            case "uploading":
+                blocks.append(
+                    f"{idx}. `{display_name}`\n"
+                    f"   **GID:** `{gid_short}` | **Status:** 📤 Uploading…"
+                )
+            case "complete":
+                total = entry["total_bytes"]
+                elapsed_text = _format_elapsed(entry["started_at"])
+                size_text = (
+                    f" | **Size:** {format_size(total)}" if total > 0 else ""
+                )
+                blocks.append(
+                    f"{idx}. `{display_name}`\n"
+                    f"   **GID:** `{gid_short}` | **Status:** ✅ Complete"
+                    f"{size_text} | **Elapsed:** {elapsed_text}"
+                )
+            case "error":
+                err = entry["error_msg"] or "unknown error"
+                blocks.append(
+                    f"{idx}. `{display_name}`\n"
+                    f"   **GID:** `{gid_short}` | ❌ {err}"
+                )
+            case "cancelled":
+                blocks.append(
+                    f"{idx}. `{display_name}`\n"
+                    f"   **GID:** `{gid_short}` | 🚫 Cancelled"
+                )
+
+    return "\n\n".join(blocks)

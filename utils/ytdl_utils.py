@@ -256,6 +256,7 @@ class YdlOptions(TypedDict, total=False):
     extract_flat: str
     merge_output_format: str
     progress_hooks: list[Callable[[dict[str, object]], None]]
+    external_downloader: str
 
 
 class DownloadProgress(TypedDict, total=False):
@@ -328,6 +329,10 @@ def download_video(
         "no_warnings": True,
         "writethumbnail": True,
     }
+
+    # Use aria2c as external downloader when available for faster downloads.
+    if shutil.which("aria2c"):
+        options["external_downloader"] = "aria2c"
 
     if is_audio:
         options["format"] = format_id if format_id else "bestaudio/best"
@@ -622,27 +627,4 @@ def normalize_acodec(codec: str) -> str:
     return codec
 
 
-# ---------------------------------------------------------------------------
-# Media duration formatting
-# ---------------------------------------------------------------------------
 
-
-def format_duration(duration_seconds: int | float | None) -> str:
-    """Formats a duration value into a human-readable HH:MM:SS or MM:SS string.
-
-    Args:
-        duration_seconds: Duration in seconds, or ``None`` / negative values for
-            unknown durations.
-
-    Returns:
-        Formatted duration string, e.g. ``"03:47"`` or ``"1:02:30"``.
-        Returns ``"Unknown"`` when the input is missing or invalid.
-    """
-    if not isinstance(duration_seconds, (int, float)) or duration_seconds < 0:
-        return "Unknown"
-    total = int(duration_seconds)
-    hours, remainder = divmod(total, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    if hours > 0:
-        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-    return f"{minutes:02d}:{seconds:02d}"

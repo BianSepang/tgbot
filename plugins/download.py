@@ -1,0 +1,461 @@
+"""Download and cancel command handlers backed by aria2c RPC."""
+
+import asyncio
+import logging
+import os
+import time
+import urllib.parse
+
+from pyrogram import Client
+from pyrogram.types import (
+    Message,
+)
+
+from core.config import ADMIN_IDS
+from core.handler import command
+from utils.aria2_client import (
+    Aria2Status,
+    ChatDownloadState,
+    DownloadEntry,
+    add_uri,
+    build_status_text,
+    get_chat_state,
+    health_check,
+    is_available,
+    remove_download,
+    tell_status,
+)
+from utils.download_upload import (
+    UploadProgressState,
+    safe_edit_status_message,
+    upload_progress,
+)
+from utils.ytdl_utils import validate_url
+
+logger = logging.getLogger(__name__)
+
+STATUS_POLL_INTERVAL_SECONDS: float = 3.0
+STATUS_EDIT_INTERVAL_SECONDS: float = 5.0
+
+os.makedirs("downloads", exist_ok=True)
+
+
+def _filename_from_aria2(status: Aria2Status) -> str:
+    """Extracts the download filename from an aria2c status response.
+
+    Falls back to parsing the first URI when no local path is available yet.
+
+    Args:
+        status: ``Aria2Status`` dict returned by ``tell_status``.
+
+    Returns:
+        A human-readable filename string.
+    """
+    files = status.get("files")
+    if isinstance(files, list) and files:
+        first = files[0]
+        if isinstance(first, dict):
+            path = first.get("path")
+            if isinstance(path, str) and path:
+                return os.path.basename(path)
+            # File not allocated yet — try the URI.
+            uris = first.get("uris")
+            if isinstance(uris, list) and uris:
+                uri_entry = uris[0]
+                if isinstance(uri_entry, dict):
+                    uri = uri_entry.get("uri")
+                    if isinstance(uri, str):
+                        parsed = urllib.parse.urlparse(uri)
+                        return (
+                            os.path.basename(parsed.path) or "download"
+                        )
+    return "download"
+
+
+def _filepath_from_aria2(status: Aria2Status) -> str | None:
+    """Extracts the absolute file path from an aria2c status response.
+
+    Args:
+        status: ``Aria2Status`` dict returned by ``tell_status``.
+
+    Returns:
+        Absolute file path string, or ``None`` when unavailable.
+    """
+    files = status.get("files")
+    if isinstance(files, list) and files:
+        first = files[0]
+        if isinstance(first, dict):
+            path = first.get("path")
+            if isinstance(path, str) and path and os.path.exists(path):
+                return path
+    return None
+
+
+async def _refresh_status_message(
+    client: Client,
+    chat_id: int,
+    state: ChatDownloadState,
+) -> None:
+    """Rebuilds and edits the consolidated status message for a chat.
+
+    Rate-limits edits to one every ``STATUS_EDIT_INTERVAL_SECONDS``.
+    Creates a new status message when the previous one is missing.
+
+    Args:
+        client: Active bot client.
+        chat_id: Target chat identifier.
+        state: Per-chat download state.
+
+    Returns:
+        None
+    """
+    import time
+
+    now = time.time()
+    if now - state.last_edit < STATUS_EDIT_INTERVAL_SECONDS:
+        return
+
+    text = build_status_text(state)
+    if state.status_message is not None:
+        await safe_edit_status_message(state.status_message, text)
+    else:
+        state.status_message = await client.send_message(chat_id, text)
+    state.last_edit = now
+
+
+async def _monitor_download(
+    client: Client,
+    chat_id: int,
+    gid: str,
+) -> None:
+    """Polls aria2c for a single download and drives its lifecycle.
+
+    Updates the ``DownloadEntry`` in the chat state, refreshes the
+    consolidated status message, and uploads the completed file to Telegram.
+
+    Args:
+        client: Active bot client.
+        chat_id: Chat where the download was requested.
+        gid: aria2c download GID.
+
+    Returns:
+        None
+    """
+    state = get_chat_state(chat_id)
+    file_path: str | None = None
+
+    try:
+        while True:
+            try:
+                status = await tell_status(gid)
+            except Exception:
+                logger.warning("[%s] tell_status failed, retrying…", gid)
+                await asyncio.sleep(STATUS_POLL_INTERVAL_SECONDS)
+                continue
+
+            aria2_status = str(status.get("status", ""))
+
+            async with state.lock:
+                entry = state.entries.get(gid)
+                if entry is None:
+                    return  # Removed externally (e.g. /cancel).
+
+                # Update filename once aria2c allocates the file.
+                new_name = _filename_from_aria2(status)
+                if new_name and new_name != "download":
+                    entry["filename"] = new_name
+
+                total = int(status.get("totalLength", 0))
+                completed = int(status.get("completedLength", 0))
+                speed = int(status.get("downloadSpeed", 0))
+                pct = (completed * 100.0 / total) if total > 0 else 0.0
+
+                entry["progress_pct"] = pct
+                entry["speed"] = float(speed)
+                entry["total_bytes"] = float(total)
+                entry["downloaded_bytes"] = float(completed)
+
+                match aria2_status:
+                    case "active" | "waiting":
+                        if entry["started_at"] <= 0:
+                            entry["started_at"] = time.time()
+                        entry["status"] = "downloading"
+                    case "paused":
+                        entry["status"] = "downloading"
+                    case "complete":
+                        entry["status"] = "uploading"
+                    case "error":
+                        err_msg = str(
+                            status.get("errorMessage", "")
+                        ) or f"error code {status.get('errorCode', '?')}"
+                        entry["status"] = "error"
+                        entry["error_msg"] = err_msg
+                    case "removed":
+                        entry["status"] = "cancelled"
+
+                await _refresh_status_message(client, chat_id, state)
+
+            # Terminal states — break out of the poll loop.
+            if aria2_status in {"complete", "error", "removed"}:
+                break
+
+            await asyncio.sleep(STATUS_POLL_INTERVAL_SECONDS)
+
+        # --- Post-download handling ---
+        async with state.lock:
+            entry = state.entries.get(gid)
+            if entry is None:
+                return
+
+        if aria2_status == "complete":
+            file_path = _filepath_from_aria2(status)
+            if file_path and os.path.exists(file_path):
+                async with state.lock:
+                    if gid in state.entries:
+                        state.entries[gid]["status"] = "uploading"
+                    await _refresh_status_message(client, chat_id, state)
+
+                _now = time.time()
+                upload_state: UploadProgressState = {
+                    "last_update": 0.0,
+                    "start_time": _now,
+                    "last_bytes": 0,
+                    "last_tick": _now,
+                }
+                safe_name = os.path.basename(file_path).replace("/", "_")
+
+                await client.send_document(
+                    chat_id=chat_id,
+                    document=file_path,
+                    file_name=safe_name,
+                    caption=f"📥 **{safe_name}**",
+                    progress=upload_progress,
+                    progress_args=(
+                        state.status_message,
+                        upload_state,
+                    ),
+                )
+
+                async with state.lock:
+                    if gid in state.entries:
+                        state.entries[gid]["status"] = "complete"
+                    await _refresh_status_message(client, chat_id, state)
+            else:
+                async with state.lock:
+                    if gid in state.entries:
+                        state.entries[gid]["status"] = "error"
+                        state.entries[gid]["error_msg"] = (
+                            "File not found after download"
+                        )
+                    await _refresh_status_message(client, chat_id, state)
+
+    except asyncio.CancelledError:
+        async with state.lock:
+            if gid in state.entries:
+                state.entries[gid]["status"] = "cancelled"
+            await _refresh_status_message(client, chat_id, state)
+
+    except Exception as exc:
+        logger.error("[%s] monitor error: %s", gid, exc, exc_info=True)
+        async with state.lock:
+            if gid in state.entries:
+                state.entries[gid]["status"] = "error"
+                state.entries[gid]["error_msg"] = str(exc)[:100]
+            await _refresh_status_message(client, chat_id, state)
+
+    finally:
+        # Cleanup downloaded file.
+        if file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+                logger.info("Cleaned up file: %s", file_path)
+            except OSError as err:
+                logger.warning("Failed to cleanup %s: %s", file_path, err)
+
+        # Remove finished entry; if last entry, finalize the status message.
+        final_msg: Message | None = None
+        async with state.lock:
+            state.entries.pop(gid, None)
+            if state.entries:
+                # Force an immediate edit so the list reflects the removal.
+                state.last_edit = 0.0
+                await _refresh_status_message(client, chat_id, state)
+            elif state.status_message is not None:
+                final_msg = state.status_message
+                state.status_message = None
+                await safe_edit_status_message(
+                    final_msg,
+                    "📋 **Downloads** — all downloads finished.",
+                )
+
+        if final_msg is not None:
+            await asyncio.sleep(5.0)
+            await final_msg.delete()
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+@command(
+    "download",
+    category="Media",
+    description="Download a file via aria2c. Use /download <url>",
+    plugin="download",
+    usage="<url>",
+    aliases=["dl"],
+)
+async def download_command(client: Client, message: Message) -> None:
+    """Starts an aria2c download for the given URL.
+
+    Args:
+        client: Active bot client.
+        message: Incoming command message.
+
+    Returns:
+        None
+    """
+    if not is_available():
+        await message.reply_text(
+            "❌ **aria2c is not installed.** "
+            "The `/download` command is unavailable."
+        )
+        return
+
+    if len(message.command) < 2:
+        await message.reply_text(
+            "**Usage:** `/download <url>`\n\n"
+            "**Example:**\n"
+            "• `/download https://example.com/file.zip`",
+        )
+        return
+
+    url = message.command[1]
+    if not validate_url(url):
+        await message.reply_text(
+            "❌ **Invalid URL.** Only public HTTP/HTTPS URLs are supported."
+        )
+        return
+
+    if not message.from_user:
+        await message.reply_text(
+            "❌ Unable to determine your user identity for this request."
+        )
+        return
+
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+
+    if not await health_check():
+        await message.reply_text(
+            "❌ **aria2c daemon is unresponsive and could not be restarted.**"
+            " Please try again later."
+        )
+        return
+
+    try:
+        gid = await add_uri(url)
+    except Exception as exc:
+        logger.error("aria2.addUri failed: %s", exc, exc_info=True)
+        await message.reply_text(f"❌ **Failed to add download:**\n`{exc}`")
+        return
+
+    # Derive an initial filename from the URL.
+    parsed = urllib.parse.urlparse(url)
+    initial_name = os.path.basename(parsed.path) or "download"
+
+    entry: DownloadEntry = {
+        "gid": gid,
+        "url": url,
+        "user_id": user_id,
+        "status": "pending",
+        "filename": initial_name,
+        "progress_pct": 0.0,
+        "speed": 0.0,
+        "error_msg": "",
+        "started_at": 0.0,
+        "total_bytes": 0.0,
+        "downloaded_bytes": 0.0,
+    }
+
+    state = get_chat_state(chat_id)
+    async with state.lock:
+        state.entries[gid] = entry
+        # Force immediate edit for the new addition.
+        state.last_edit = 0.0
+        await _refresh_status_message(client, chat_id, state)
+
+    # Spawn a per-GID monitoring task.
+    asyncio.create_task(_monitor_download(client, chat_id, gid))
+    logger.info(
+        "Download queued: gid=%s url=%s user=%d chat=%d",
+        gid,
+        url,
+        user_id,
+        chat_id,
+    )
+
+
+@command(
+    "cancel",
+    category="Media",
+    description="Cancel an active download. Use /cancel <gid>",
+    plugin="download",
+    usage="<gid>",
+)
+async def cancel_command(client: Client, message: Message) -> None:
+    """Cancels an active aria2c download by GID.
+
+    Requires a GID argument (visible in the download status message).
+    Only the download owner or an admin may cancel a download.
+
+    Args:
+        client: Active bot client.
+        message: Incoming command message.
+
+    Returns:
+        None
+    """
+    if not is_available():
+        await message.reply_text(
+            "❌ **aria2c is not installed.** "
+            "The `/cancel` command is unavailable."
+        )
+        return
+
+    if len(message.command) < 2:
+        await message.reply_text(
+            "**Usage:** `/cancel <gid>`\n\n"
+            "The GID is shown in the download status message.",
+        )
+        return
+
+    chat_id = message.chat.id
+    state = get_chat_state(chat_id)
+    user_id = message.from_user.id if message.from_user else 0
+    is_admin = user_id in ADMIN_IDS
+    gid = message.command[1]
+
+    async with state.lock:
+        entry = state.entries.get(gid)
+        if entry is None:
+            await message.reply_text(
+                f"❌ No active download with GID `{gid}` in this chat."
+            )
+            return
+        if entry["user_id"] != user_id and not is_admin:
+            await message.reply_text(
+                "❌ You can only cancel your own downloads."
+            )
+            return
+
+    await remove_download(gid)
+
+    async with state.lock:
+        if gid in state.entries:
+            state.entries[gid]["status"] = "cancelled"
+        state.last_edit = 0.0
+        await _refresh_status_message(client, chat_id, state)
+
+    await message.reply_text(f"🚫 Download `{gid}` cancelled.")
