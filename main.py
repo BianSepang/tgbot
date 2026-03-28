@@ -11,13 +11,8 @@ from pyrogram import Client
 from pyrogram.enums import ParseMode
 from pyrogram.errors import RPCError
 
-import plugins.admin  # noqa: F401
-import plugins.control  # noqa: F401
-import plugins.download  # noqa: F401
-import plugins.general  # noqa: F401
-import plugins.help  # noqa: F401
-import plugins.ytdl  # noqa: F401
 from core.config import API_ID, API_HASH, BOT_TOKEN
+from plugins import load_plugins
 from core.handler import register_handlers
 from utils.aria2_client import start_daemon, stop_daemon
 from utils.state_db import close_db, init_db
@@ -81,6 +76,7 @@ async def _startup(app: Client) -> None:
         raise RuntimeError(f"Database initialisation failed: {exc}") from exc
 
     await start_daemon()  # Non-fatal; sets ARIA2_AVAILABLE = False on failure.
+    load_plugins()
     register_handlers(app)
 
 
