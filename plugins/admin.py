@@ -12,6 +12,7 @@ from core.handler import command
 
 logger = logging.getLogger(__name__)
 
+
 @command(
     "shutdown",
     category="Admin",

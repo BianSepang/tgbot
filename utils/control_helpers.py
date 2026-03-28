@@ -58,9 +58,7 @@ async def apply_disable_command(target: str, reply: ReplyFunc) -> None:
         None
     """
     if target in PROTECTED_COMMANDS:
-        await reply(
-            f"❌ `/{target}` is a protected command and cannot be disabled."
-        )
+        await reply(f"❌ `/{target}` is a protected command and cannot be disabled.")
         return
     if not is_command_enabled(target):
         await reply(f"ℹ️ Command `/{target}` is already disabled.")
@@ -84,9 +82,7 @@ async def apply_disable_plugin(target: str, reply: ReplyFunc) -> None:
         cmd in PROTECTED_COMMANDS for cmd in plugin_cmds
     )
     if is_protected_plugin:
-        await reply(
-            f"❌ Plugin `{target}` is fully protected and cannot be disabled."
-        )
+        await reply(f"❌ Plugin `{target}` is fully protected and cannot be disabled.")
         return
     if not is_plugin_enabled(target):
         await reply(f"ℹ️ Plugin `{target}` is already disabled.")

@@ -70,6 +70,7 @@ async def disable_handler(client: Client, message: Message) -> None:
         return
 
     if in_cmd:
+
         async def _reply_cmd(text: str) -> None:
             await message.reply_text(text)
 
@@ -77,6 +78,7 @@ async def disable_handler(client: Client, message: Message) -> None:
         return
 
     if in_plug:
+
         async def _reply_plug(text: str) -> None:
             await message.reply_text(text)
 
@@ -126,6 +128,7 @@ async def enable_handler(client: Client, message: Message) -> None:
         return
 
     if in_cmd:
+
         async def _reply_cmd(text: str) -> None:
             await message.reply_text(text)
 
@@ -133,6 +136,7 @@ async def enable_handler(client: Client, message: Message) -> None:
         return
 
     if in_plug:
+
         async def _reply_plug(text: str) -> None:
             await message.reply_text(text)
 

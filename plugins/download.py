@@ -27,6 +27,7 @@ from utils.aria2_client import (
 )
 from utils.download_upload import (
     UploadProgressState,
+    cleanup_file,
     safe_edit_status_message,
     upload_progress,
 )
@@ -66,9 +67,7 @@ def _filename_from_aria2(status: Aria2Status) -> str:
                     uri = uri_entry.get("uri")
                     if isinstance(uri, str):
                         parsed = urllib.parse.urlparse(uri)
-                        return (
-                            os.path.basename(parsed.path) or "download"
-                        )
+                        return os.path.basename(parsed.path) or "download"
     return "download"
 
 
@@ -109,8 +108,6 @@ async def _refresh_status_message(
     Returns:
         None
     """
-    import time
-
     now = time.time()
     if now - state.last_edit < STATUS_EDIT_INTERVAL_SECONDS:
         return
@@ -185,9 +182,10 @@ async def _monitor_download(
                     case "complete":
                         entry["status"] = "uploading"
                     case "error":
-                        err_msg = str(
-                            status.get("errorMessage", "")
-                        ) or f"error code {status.get('errorCode', '?')}"
+                        err_msg = (
+                            str(status.get("errorMessage", ""))
+                            or f"error code {status.get('errorCode', '?')}"
+                        )
                         entry["status"] = "error"
                         entry["error_msg"] = err_msg
                     case "removed":
@@ -254,6 +252,11 @@ async def _monitor_download(
             if gid in state.entries:
                 state.entries[gid]["status"] = "cancelled"
             await _refresh_status_message(client, chat_id, state)
+        # Best-effort aria2c cleanup so partial files are removed.
+        try:
+            await remove_download(gid)
+        except (TimeoutError, OSError):
+            pass
 
     except Exception as exc:
         logger.error("[%s] monitor error: %s", gid, exc, exc_info=True)
@@ -264,13 +267,18 @@ async def _monitor_download(
             await _refresh_status_message(client, chat_id, state)
 
     finally:
+        # Resolve file path from aria2c if not already known, so partial
+        # downloads are cleaned up even on cancellation.
+        if file_path is None:
+            try:
+                final_status = await tell_status(gid)
+                file_path = _filepath_from_aria2(final_status)
+            except Exception:
+                pass
+
         # Cleanup downloaded file.
         if file_path and os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-                logger.info("Cleaned up file: %s", file_path)
-            except OSError as err:
-                logger.warning("Failed to cleanup %s: %s", file_path, err)
+            cleanup_file(file_path, logger)
 
         # Remove finished entry; if last entry, finalize the status message.
         final_msg: Message | None = None
@@ -318,8 +326,7 @@ async def download_command(client: Client, message: Message) -> None:
     """
     if not is_available():
         await message.reply_text(
-            "❌ **aria2c is not installed.** "
-            "The `/download` command is unavailable."
+            "❌ **aria2c is not installed.** The `/download` command is unavailable."
         )
         return
 
@@ -419,8 +426,7 @@ async def cancel_command(client: Client, message: Message) -> None:
     """
     if not is_available():
         await message.reply_text(
-            "❌ **aria2c is not installed.** "
-            "The `/cancel` command is unavailable."
+            "❌ **aria2c is not installed.** The `/cancel` command is unavailable."
         )
         return
 
@@ -445,9 +451,7 @@ async def cancel_command(client: Client, message: Message) -> None:
             )
             return
         if entry["user_id"] != user_id and not is_admin:
-            await message.reply_text(
-                "❌ You can only cancel your own downloads."
-            )
+            await message.reply_text("❌ You can only cancel your own downloads.")
             return
 
     await remove_download(gid)

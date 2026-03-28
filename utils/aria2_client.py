@@ -64,8 +64,7 @@ def start_daemon() -> None:
     aria2c_bin = shutil.which("aria2c")
     if aria2c_bin is None:
         logger.warning(
-            "aria2c binary not found on PATH. "
-            "/download command will be unavailable."
+            "aria2c binary not found on PATH. /download command will be unavailable."
         )
         ARIA2_AVAILABLE = False
         return
@@ -99,16 +98,12 @@ def start_daemon() -> None:
         try:
             proxy.aria2.getVersion()
             ARIA2_AVAILABLE = True
-            logger.info(
-                "aria2c daemon started on port 6800 (pid=%d)", _process.pid
-            )
+            logger.info("aria2c daemon started on port 6800 (pid=%d)", _process.pid)
             return
         except (ConnectionRefusedError, OSError):
             time.sleep(0.4 * attempt)
 
-    logger.error(
-        "aria2c process started but RPC is unreachable after retries."
-    )
+    logger.error("aria2c process started but RPC is unreachable after retries.")
     stop_daemon()
     ARIA2_AVAILABLE = False
 
@@ -125,8 +120,17 @@ def stop_daemon() -> None:
         try:
             _process.terminate()
             _process.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
             _process.kill()
+            try:
+                _process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    "aria2c process (pid=%d) did not exit after SIGKILL",
+                    _process.pid,
+                )
+        except OSError:
+            pass
         logger.info("aria2c daemon stopped.")
         _process = None
     ARIA2_AVAILABLE = False
@@ -162,8 +166,13 @@ def _rpc_proxy() -> xmlrpc.client.ServerProxy:
 async def add_uri(url: str) -> str:
     """Adds a download URI and returns the assigned GID.
 
+    **Security:** Callers MUST validate ``url`` with
+    ``ytdl_utils.validate_url()`` (or equivalent) before invoking this
+    function.  No URL validation is performed here because this layer is
+    transport-only.
+
     Args:
-        url: HTTP/HTTPS URL to download.
+        url: HTTP/HTTPS URL to download.  Must be pre-validated.
 
     Returns:
         The GID string assigned by aria2c.
@@ -206,9 +215,7 @@ async def remove_download(gid: str) -> None:
     try:
         await asyncio.wait_for(asyncio.to_thread(_call), timeout=10.0)
     except asyncio.TimeoutError as exc:
-        raise TimeoutError(
-            "aria2c RPC timed out while cancelling download"
-        ) from exc
+        raise TimeoutError("aria2c RPC timed out while cancelling download") from exc
 
 
 async def tell_status(gid: str) -> Aria2Status:
@@ -254,9 +261,7 @@ async def tell_active() -> list[Aria2Status]:
 
     def _call() -> list[Aria2Status]:
         proxy = _rpc_proxy()
-        raw_list = cast(
-            list[dict[str, object]], proxy.aria2.tellActive()
-        )
+        raw_list = cast(list[dict[str, object]], proxy.aria2.tellActive())
         results: list[Aria2Status] = []
         for raw in raw_list:
             files_raw = raw.get("files", [])
@@ -476,9 +481,7 @@ def build_status_text(state: ChatDownloadState) -> str:
             case "complete":
                 total = entry["total_bytes"]
                 elapsed_text = _format_elapsed(entry["started_at"])
-                size_text = (
-                    f" | **Size:** {format_size(total)}" if total > 0 else ""
-                )
+                size_text = f" | **Size:** {format_size(total)}" if total > 0 else ""
                 blocks.append(
                     f"{idx}. `{display_name}`\n"
                     f"   **GID:** `{gid_short}` | **Status:** ✅ Complete"
@@ -487,13 +490,11 @@ def build_status_text(state: ChatDownloadState) -> str:
             case "error":
                 err = entry["error_msg"] or "unknown error"
                 blocks.append(
-                    f"{idx}. `{display_name}`\n"
-                    f"   **GID:** `{gid_short}` | ❌ {err}"
+                    f"{idx}. `{display_name}`\n   **GID:** `{gid_short}` | ❌ {err}"
                 )
             case "cancelled":
                 blocks.append(
-                    f"{idx}. `{display_name}`\n"
-                    f"   **GID:** `{gid_short}` | 🚫 Cancelled"
+                    f"{idx}. `{display_name}`\n   **GID:** `{gid_short}` | 🚫 Cancelled"
                 )
 
     return "\n\n".join(blocks)

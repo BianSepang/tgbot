@@ -24,6 +24,7 @@ from utils.download_upload import (
     DownloadStatusState,
     UploadProgressState,
     build_download_status_text,
+    cleanup_file,
     format_duration,
     safe_edit_status_message,
     upload_progress,
@@ -204,7 +205,7 @@ async def ytdl_command(client: Client, message: Message) -> None:
             )
 
         except (DownloadError, OSError, RuntimeError, ValueError) as err:
-            logger.error(f"ytsearch error: {err}", exc_info=True)
+            logger.error("ytsearch error: %s", err, exc_info=True)
             await status_msg.edit_text(
                 f"❌ **An error occurred during search:**\n`{err}`",
             )
@@ -452,8 +453,8 @@ async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> No
         )
 
     except (DownloadError, OSError, RuntimeError, ValueError) as err:
-        logger.error(f"ytdl extract info error: {err}", exc_info=True)
-        await query.edit_message_text(f"❌ Failed to fetch formats: {err}")
+        logger.error("ytdl extract info error: %s", err, exc_info=True)
+        await query.edit_message_text(f"❌ **Failed to fetch formats:**\n`{err}`")
 
 
 async def _monitor_download_progress(
@@ -690,25 +691,17 @@ async def _execute_download(
         await query.message.delete()
 
     except (DownloadError, OSError, RuntimeError, ValueError) as err:
-        logger.error(f"ytdl error: {err}", exc_info=True)
+        logger.error("ytdl error: %s", err, exc_info=True)
         await safe_edit_status_message(
-            query.message, f"❌ **An error occurred:**\n{err}"
+            query.message, f"❌ **An error occurred:**\n`{err}`"
         )
 
     finally:
         if file_path and os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-                logger.info(f"Cleaned up file: {file_path}")
-            except OSError as cleanup_err:
-                logger.warning(f"Failed to cleanup {file_path}: {cleanup_err}")
+            cleanup_file(file_path, logger)
 
         if thumbnail_path and os.path.exists(thumbnail_path):
-            try:
-                os.remove(thumbnail_path)
-                logger.info(f"Cleaned up thumbnail: {thumbnail_path}")
-            except OSError as thumb_err:
-                logger.warning(f"Failed to cleanup thumbnail {thumbnail_path}: {thumb_err}")
+            cleanup_file(thumbnail_path, logger)
 
         if short_id in ytdl_state:
             del ytdl_state[short_id]
@@ -873,7 +866,13 @@ async def handle_ytdl_output(client: Client, query: CallbackQuery) -> None:
     ytdl_state = get_ytdl_state(client)
     short_id = query.matches[0].group(1)
     format_id = query.matches[0].group(2)
-    output_choice = cast(Literal["native", "mp3", "mp4"], query.matches[0].group(3))
+    raw_output = query.matches[0].group(3)
+
+    if raw_output not in {"native", "mp3", "mp4"}:
+        await query.answer("Invalid output format.", show_alert=True)
+        return
+
+    output_choice = cast(Literal["native", "mp3", "mp4"], raw_output)
 
     if not validate_format_id(format_id):
         await query.answer("Invalid format selection.", show_alert=True)

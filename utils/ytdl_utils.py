@@ -2,6 +2,7 @@
 
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
@@ -12,6 +13,8 @@ from pathlib import Path
 from typing import Callable, TypedDict, cast
 
 import yt_dlp
+
+logger = logging.getLogger(__name__)
 
 _DOWNLOADS_DIR = Path("downloads").resolve()
 
@@ -402,11 +405,19 @@ def download_video(
                     )
             elif not os.path.exists(file_path):
                 # Native container — locate the file yt-dlp actually wrote.
+                logger.warning(
+                    "Expected audio file not found: %s; scanning for alternatives",
+                    file_path,
+                )
                 base_path = os.path.splitext(file_path)[0]
                 file_path = (
                     _find_file_by_extensions(base_path, _AUDIO_EXTENSIONS) or file_path
                 )
         elif not os.path.exists(file_path):
+            logger.warning(
+                "Expected video file not found: %s; scanning for alternatives",
+                file_path,
+            )
             base_path = os.path.splitext(file_path)[0]
             file_path = (
                 _find_file_by_extensions(base_path, _VIDEO_EXTENSIONS) or file_path
@@ -625,6 +636,3 @@ def normalize_acodec(codec: str) -> str:
     if lower.startswith("flac"):
         return "FLAC"
     return codec
-
-
-

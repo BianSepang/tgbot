@@ -42,6 +42,5 @@ if not all([API_ID, API_HASH, BOT_TOKEN]):
 
 if not ADMIN_IDS:
     logger.warning(
-        "No admin IDs configured in config.toml. "
-        "Admin commands will be inaccessible."
+        "No admin IDs configured in config.toml. Admin commands will be inaccessible."
     )

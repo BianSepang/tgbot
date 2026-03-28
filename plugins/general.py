@@ -47,4 +47,4 @@ async def ping_command(client: Client, message: Message) -> None:
     end_time = time.perf_counter()
 
     latency = round((end_time - start_time) * 1000, 2)
-    await reply.edit_text(f"🏓 Pong! Latency: {latency}ms")
+    await reply.edit_text(f"🏓 Pong! Latency: `{latency}ms`")

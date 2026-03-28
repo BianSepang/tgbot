@@ -1,8 +1,11 @@
 """Utilities for tracking upload progress in chat."""
 
 import asyncio
+import logging
 import math
+import os
 import time
+from pathlib import Path
 from typing import Literal, TypedDict
 
 from pyrogram.errors import FloodWait, RPCError
@@ -179,13 +182,9 @@ def format_duration(
     if hrs > 0:
         parts.append(f"{hrs} hour" if hrs == 1 else f"{hrs} hours")
     if mins > 0:
-        parts.append(
-            f"{mins} minute" if mins == 1 else f"{mins} minutes"
-        )
+        parts.append(f"{mins} minute" if mins == 1 else f"{mins} minutes")
     if secs > 0:
-        parts.append(
-            f"{secs} second" if secs == 1 else f"{secs} seconds"
-        )
+        parts.append(f"{secs} second" if secs == 1 else f"{secs} seconds")
     return " ".join(parts)
 
 
@@ -217,9 +216,7 @@ def build_download_status_text(
     ]
 
     if total > 0:
-        lines.append(
-            f"**Size:** {format_size(downloaded)} / {format_size(total)}"
-        )
+        lines.append(f"**Size:** {format_size(downloaded)} / {format_size(total)}")
     else:
         lines.append(f"**Downloaded:** {format_size(downloaded)}")
 
@@ -249,3 +246,24 @@ async def safe_edit_status_message(message: Message, text: str) -> None:
         await asyncio.sleep(delay)
     except RPCError:
         pass
+
+
+def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:
+    """Removes a file from disk, logging the outcome.
+
+    Silently succeeds when the file does not exist.
+
+    Args:
+        path: Filesystem path to remove.
+        file_logger: Logger instance for status/warning messages.
+
+    Returns:
+        None
+    """
+    try:
+        os.remove(path)
+        file_logger.info("Cleaned up file: %s", path)
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        file_logger.warning("Failed to cleanup %s: %s", path, err)

@@ -7,6 +7,10 @@ from pyrogram import Client
 
 SESSION_TTL_SECONDS: float = 3600.0
 
+# SECURITY NOTE: Session state is stored as dynamic attributes on the
+# mutable Client object and validated only by user_id.  A future hardening
+# pass should introduce HMAC-signed session tokens or a server-side session
+# store to prevent session-forgery via crafted callback data.
 YTDL_STATE_ATTR: str = "_ytdl_state"
 YTSEARCH_STATE_ATTR: str = "_ytsearch_state"
 
@@ -44,7 +48,12 @@ def _get_session_state(client: Client, attr: str) -> dict[str, object]:
         state = {}
         setattr(client, attr, state)
     cutoff = time.time() - SESSION_TTL_SECONDS
-    stale = [k for k, v in state.items() if v.get("timestamp", 0) < cutoff]
+    stale = [
+        k
+        for k, v in state.items()
+        if not isinstance(v.get("timestamp"), (int, float))
+        or v.get("timestamp", 0) < cutoff
+    ]
     for k in stale:
         del state[k]
     return state

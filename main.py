@@ -7,17 +7,17 @@ import signal
 import sys
 from types import FrameType
 
+from pyrogram import Client
+from pyrogram.enums import ParseMode
+
 import plugins.admin  # noqa: F401
 import plugins.control  # noqa: F401
 import plugins.download  # noqa: F401
 import plugins.general  # noqa: F401
 import plugins.help  # noqa: F401
 import plugins.ytdl  # noqa: F401
-
 from core.config import API_ID, API_HASH, BOT_TOKEN
 from core.handler import register_handlers
-from pyrogram import Client
-from pyrogram.enums import ParseMode
 from utils.aria2_client import start_daemon, stop_daemon
 from utils.state_db import init_db
 
@@ -49,7 +49,7 @@ def graceful_exit(signum: int, frame: FrameType | None) -> None:
         None
     """
     del frame
-    logger.info(f"Received signal {signum}. Shutting down gracefully...")
+    logger.info("Received signal %d. Shutting down gracefully...", signum)
     stop_daemon()
     try:
         loop = asyncio.get_running_loop()
@@ -80,7 +80,7 @@ if __name__ == "__main__":
     try:
         app.run()
     except (OSError, RuntimeError) as err:
-        logger.error(f"Bot encountered an error: {err}")
+        logger.error("Bot encountered an error: %s", err)
     finally:
         stop_daemon()
 

@@ -102,9 +102,7 @@ def command(
         )
 
         cmd_filter: Filter = (
-            filters.command(name)
-            if not aliases
-            else filters.command([name] + aliases)  # pyright: ignore[reportArgumentType]
+            filters.command(name) if not aliases else filters.command([name] + aliases)  # pyright: ignore[reportArgumentType]
         )
         composed: Filter = cmd_filter & enabled_filter(name, plugin)
         if extra_filters is not None:
