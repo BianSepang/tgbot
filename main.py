@@ -35,6 +35,7 @@ app = Client(
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
     parse_mode=ParseMode.MARKDOWN,
+    max_concurrent_transmissions=3,
 )
 
 

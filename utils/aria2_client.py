@@ -341,6 +341,11 @@ class DownloadEntry(TypedDict):
     started_at: float
     total_bytes: float
     downloaded_bytes: float
+    upload_pct: float
+    upload_speed: float
+    upload_elapsed: float
+    upload_eta: float
+    upload_current_bytes: float
 
 
 @dataclass
@@ -349,6 +354,7 @@ class ChatDownloadState:
 
     status_message: Message | None = None
     entries: dict[str, DownloadEntry] = field(default_factory=dict)
+    tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_edit: float = 0.0
 
@@ -474,10 +480,56 @@ def build_status_text(state: ChatDownloadState) -> str:
                     f"   **ETA:** {eta_text} | **Elapsed:** {elapsed_text}"
                 )
             case "uploading":
-                blocks.append(
-                    f"{idx}. `{display_name}`\n"
-                    f"   **GID:** `{gid_short}` | **Status:** 📤 Uploading…"
-                )
+                up_pct = entry["upload_pct"]
+                up_speed = entry["upload_speed"]
+                if up_pct > 0.0 or up_speed > 0.0:
+                    bar = build_progress_bar(up_pct)
+                    total = entry["total_bytes"]
+                    uploaded = entry["upload_current_bytes"]
+                    remaining = total - uploaded if total > 0 else 0.0
+                    eta_text = _format_eta(up_speed, remaining)
+                    up_elapsed = entry["upload_elapsed"]
+                    if up_elapsed > 0:
+                        el_int = int(up_elapsed)
+                        if el_int < 60:
+                            el_text = f"~{el_int}s"
+                        elif el_int < 3600:
+                            m, s = divmod(el_int, 60)
+                            el_text = f"~{m}m {s}s"
+                        else:
+                            h, rem = divmod(el_int, 3600)
+                            m = rem // 60
+                            el_text = f"~{h}h {m}m"
+                    else:
+                        el_text = "—"
+
+                    size_line = (
+                        f"   **Size:** {format_size(uploaded)}"
+                        f" / {format_size(total)}"
+                        if total > 0
+                        else f"   **Uploaded:** {format_size(uploaded)}"
+                    )
+                    speed_text = (
+                        f" | **Speed:** {format_size(up_speed)}/s"
+                        if up_speed > 0
+                        else ""
+                    )
+
+                    blocks.append(
+                        f"{idx}. `{display_name}`\n"
+                        f"   **GID:** `{gid_short}`"
+                        f" | **Status:** 📤 Uploading\n"
+                        f"   {bar} **{up_pct:.1f}%**\n"
+                        f"{size_line}{speed_text}\n"
+                        f"   **ETA:** {eta_text}"
+                        f" | **Elapsed:** {el_text}"
+                    )
+                else:
+                    blocks.append(
+                        f"{idx}. `{display_name}`\n"
+                        f"   **GID:** `{gid_short}`"
+                        f" | **Status:** 📤 Uploading…"
+                    )
             case "complete":
                 total = entry["total_bytes"]
                 elapsed_text = _format_elapsed(entry["started_at"])

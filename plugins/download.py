@@ -26,10 +26,8 @@ from utils.aria2_client import (
     tell_status,
 )
 from utils.download_upload import (
-    UploadProgressState,
     cleanup_file,
     safe_edit_status_message,
-    upload_progress,
 )
 from utils.ytdl_utils import validate_url
 
@@ -213,13 +211,50 @@ async def _monitor_download(
                         state.entries[gid]["status"] = "uploading"
                     await _refresh_status_message(client, chat_id, state)
 
-                _now = time.time()
-                upload_state: UploadProgressState = {
-                    "last_update": 0.0,
-                    "start_time": _now,
-                    "last_bytes": 0,
-                    "last_tick": _now,
-                }
+                _upload_start = time.time()
+                _upload_tracker = {"last_bytes": 0, "last_tick": _upload_start}
+
+                async def _on_upload_progress(
+                    current: int,
+                    total: int,
+                ) -> None:
+                    now = time.time()
+                    tick_delta = now - _upload_tracker["last_tick"]
+                    if tick_delta > 0:
+                        speed = (
+                            current - _upload_tracker["last_bytes"]
+                        ) / tick_delta
+                    else:
+                        speed = 0.0
+
+                    # Force immediate refresh on the first real tick.
+                    first_tick = (
+                        _upload_tracker["last_bytes"] == 0 and current > 0
+                    )
+
+                    _upload_tracker["last_bytes"] = current
+                    _upload_tracker["last_tick"] = now
+
+                    elapsed = now - _upload_start
+                    pct = (current * 100.0 / total) if total > 0 else 0.0
+                    remaining = total - current
+                    eta = remaining / speed if speed > 0 else 0.0
+
+                    async with state.lock:
+                        entry = state.entries.get(gid)
+                        if entry is None:
+                            return
+                        entry["upload_pct"] = pct
+                        entry["upload_speed"] = speed
+                        entry["upload_elapsed"] = elapsed
+                        entry["upload_eta"] = eta
+                        entry["upload_current_bytes"] = float(current)
+                        if first_tick:
+                            state.last_edit = 0.0
+                        await _refresh_status_message(
+                            client, chat_id, state,
+                        )
+
                 safe_name = os.path.basename(file_path).replace("/", "_")
 
                 await client.send_document(
@@ -227,11 +262,7 @@ async def _monitor_download(
                     document=file_path,
                     file_name=safe_name,
                     caption=f"📥 **{safe_name}**",
-                    progress=upload_progress,
-                    progress_args=(
-                        state.status_message,
-                        upload_state,
-                    ),
+                    progress=_on_upload_progress,
                 )
 
                 async with state.lock:
@@ -280,10 +311,11 @@ async def _monitor_download(
         if file_path and os.path.exists(file_path):
             cleanup_file(file_path, logger)
 
-        # Remove finished entry; if last entry, finalize the status message.
+        # Remove finished entry and task handle; if last, finalize the status message.
         final_msg: Message | None = None
         async with state.lock:
             state.entries.pop(gid, None)
+            state.tasks.pop(gid, None)
             if state.entries:
                 # Force an immediate edit so the list reflects the removal.
                 state.last_edit = 0.0
@@ -384,6 +416,11 @@ async def download_command(client: Client, message: Message) -> None:
         "started_at": 0.0,
         "total_bytes": 0.0,
         "downloaded_bytes": 0.0,
+        "upload_pct": 0.0,
+        "upload_speed": 0.0,
+        "upload_elapsed": 0.0,
+        "upload_eta": 0.0,
+        "upload_current_bytes": 0.0,
     }
 
     state = get_chat_state(chat_id)
@@ -393,8 +430,8 @@ async def download_command(client: Client, message: Message) -> None:
         state.last_edit = 0.0
         await _refresh_status_message(client, chat_id, state)
 
-    # Spawn a per-GID monitoring task.
-    asyncio.create_task(_monitor_download(client, chat_id, gid))
+    # Spawn a per-GID monitoring task and store the handle for cancellation.
+    state.tasks[gid] = asyncio.create_task(_monitor_download(client, chat_id, gid))
     logger.info(
         "Download queued: gid=%s url=%s user=%d chat=%d",
         gid,
@@ -480,13 +517,26 @@ async def cancel_command(client: Client, message: Message) -> None:
             )
             return
 
-    await remove_download(full_gid)
-
-    async with state.lock:
-        if full_gid in state.entries:
-            state.entries[full_gid]["status"] = "cancelled"
-        state.last_edit = 0.0
-        await _refresh_status_message(client, chat_id, state)
+    task = state.tasks.get(full_gid)
+    if task is not None and not task.done():
+        # Cancel the monitor task — this interrupts send_document for uploads
+        # and triggers the CancelledError handler which cleans everything up.
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+    else:
+        # Fallback: download not yet started or task already finished.
+        try:
+            await remove_download(full_gid)
+        except (TimeoutError, OSError):
+            pass
+        async with state.lock:
+            if full_gid in state.entries:
+                state.entries[full_gid]["status"] = "cancelled"
+            state.last_edit = 0.0
+            await _refresh_status_message(client, chat_id, state)
 
     await message.reply_text(f"🚫 Download `{full_gid[:8]}` cancelled.")
 
@@ -523,17 +573,32 @@ async def _cancel_all(
         await message.reply_text("ℹ️ No active downloads to cancel.")
         return
 
+    live_tasks: list[asyncio.Task[None]] = []
+    no_task_gids: list[str] = []
     for gid in targets:
+        task = state.tasks.get(gid)
+        if task is not None and not task.done():
+            task.cancel()
+            live_tasks.append(task)
+        else:
+            no_task_gids.append(gid)
+
+    if live_tasks:
+        await asyncio.gather(*live_tasks, return_exceptions=True)
+
+    # Fallback for any GIDs without a live task.
+    for gid in no_task_gids:
         try:
             await remove_download(gid)
         except (TimeoutError, OSError):
             pass
 
-    async with state.lock:
-        for gid in targets:
-            if gid in state.entries:
-                state.entries[gid]["status"] = "cancelled"
-        state.last_edit = 0.0
-        await _refresh_status_message(client, chat_id, state)
+    if no_task_gids:
+        async with state.lock:
+            for gid in no_task_gids:
+                if gid in state.entries:
+                    state.entries[gid]["status"] = "cancelled"
+            state.last_edit = 0.0
+            await _refresh_status_message(client, chat_id, state)
 
     await message.reply_text(f"🚫 Cancelled {len(targets)} download(s).")
