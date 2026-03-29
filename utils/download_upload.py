@@ -249,9 +249,11 @@ async def safe_edit_status_message(message: Message, text: str) -> None:
 
 
 async def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:
-    """Removes a file from disk, logging the outcome.
+    """Removes a file and its aria2c sidecar from disk, logging the outcome.
 
-    Silently succeeds when the file does not exist.
+    Silently succeeds when either file does not exist.  The companion
+    ``<path>.aria2`` control file is removed after the primary file so that
+    orphaned control files are never left behind on cancellation or error.
 
     Args:
         path: Filesystem path to remove.
@@ -267,3 +269,12 @@ async def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:
         pass
     except OSError as err:
         file_logger.warning("Failed to cleanup %s: %s", path, err)
+
+    aria2_control = Path(path).with_suffix(Path(path).suffix + ".aria2")
+    try:
+        await aiofiles.os.remove(aria2_control)
+        file_logger.info("Cleaned up aria2 control file: %s", aria2_control)
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        file_logger.warning("Failed to cleanup %s: %s", aria2_control, err)
