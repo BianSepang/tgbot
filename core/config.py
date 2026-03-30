@@ -1,6 +1,7 @@
 """Loads and validates runtime bot configuration from TOML."""
 
 import logging
+import os
 import sys
 import tomllib
 from typing import TypedDict, cast
@@ -15,6 +16,12 @@ class BotConfig(TypedDict, total=False):
     api_hash: str
     bot_token: str
     admins: list[int]
+
+
+class YtdlConfig(TypedDict, total=False):
+    """Shape of the ``[ytdl]`` section in config.toml."""
+
+    cookies_file: str
 
 
 # Load configuration
@@ -44,3 +51,19 @@ if not ADMIN_IDS:
     logger.warning(
         "No admin IDs configured in config.toml. Admin commands will be inaccessible."
     )
+
+YTDL_CONFIG: YtdlConfig = cast(YtdlConfig, config.get("ytdl", {}))
+
+_raw_cookies_path: str = YTDL_CONFIG.get("cookies_file", "cookies.txt")
+_resolved_cookies_path: str = os.path.abspath(_raw_cookies_path)
+
+if os.path.isfile(_resolved_cookies_path):
+    YTDL_COOKIES_FILE: str | None = _resolved_cookies_path
+else:
+    if YTDL_CONFIG.get("cookies_file") is not None:
+        logger.warning(
+            "cookies_file '%s' configured in [ytdl] but not found on disk. "
+            "yt-dlp will run without cookies.",
+            _resolved_cookies_path,
+        )
+    YTDL_COOKIES_FILE = None

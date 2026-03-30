@@ -15,9 +15,23 @@ from typing import Callable, TypedDict, cast
 import aiofiles.os
 import yt_dlp
 
+from core.config import YTDL_COOKIES_FILE
+
 logger = logging.getLogger(__name__)
 
 _DOWNLOADS_DIR = Path("downloads").resolve()
+
+
+def _cookies_opts() -> dict[str, str]:
+    """Returns a yt-dlp options fragment with cookiefile when configured.
+
+    Returns:
+        Dict containing ``{"cookiefile": <path>}`` when a cookies file is
+        available, or an empty dict otherwise.
+    """
+    if YTDL_COOKIES_FILE is not None:
+        return {"cookiefile": YTDL_COOKIES_FILE}
+    return {}
 
 # Common file-extension lists used when the predicted file path doesn't exist.
 _AUDIO_EXTENSIONS: list[str] = [".m4a", ".ogg", ".opus", ".webm", ".mp4"]
@@ -287,6 +301,7 @@ class YdlOptions(TypedDict, total=False):
     merge_output_format: str
     progress_hooks: list[Callable[[dict[str, object]], None]]
     external_downloader: str
+    cookiefile: str
 
 
 class DownloadProgress(TypedDict, total=False):
@@ -316,6 +331,7 @@ async def fetch_formats(url: str) -> Mapping[str, object]:
     options: YdlOptions = {
         "quiet": True,
         "no_warnings": True,
+        **_cookies_opts(),  # pyright: ignore[reportArgumentType]
     }
 
     def _extract() -> Mapping[str, object]:
@@ -362,6 +378,7 @@ async def download_video(
         "quiet": True,
         "no_warnings": True,
         "writethumbnail": True,
+        **_cookies_opts(),  # pyright: ignore[reportArgumentType]
     }
 
     # Use aria2c as external downloader when available for faster downloads.
@@ -554,6 +571,7 @@ async def fetch_search_results(query: str) -> Mapping[str, object]:
         "extract_flat": "in_playlist",
         "quiet": True,
         "no_warnings": True,
+        **_cookies_opts(),  # pyright: ignore[reportArgumentType]
     }
 
     def _search() -> dict[str, object]:
