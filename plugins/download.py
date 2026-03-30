@@ -274,6 +274,7 @@ async def _monitor_download(
                         _cmd_msg_id = _cmd_entry["command_message_id"]
 
                 try:
+                    # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                     await client.send_document(
                         chat_id=chat_id,
                         document=file_path,
@@ -285,6 +286,7 @@ async def _monitor_download(
                 except Exception:
                     # Original command message is gone or unreachable — send
                     # the file as a plain (non-reply) message.
+                    # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                     await client.send_document(
                         chat_id=chat_id,
                         document=file_path,
