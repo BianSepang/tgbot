@@ -5,9 +5,12 @@ import logging
 import os
 import shutil
 import time
-import xmlrpc.client
+import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict, cast
+
+import aiohttp
 
 from pyrogram.types import Message
 
@@ -20,8 +23,29 @@ logger = logging.getLogger(__name__)
 ARIA2_AVAILABLE: bool = False
 """Set to ``True`` after the aria2c daemon starts successfully."""
 
-_RPC_URL: str = "http://localhost:6800/rpc"
+_JSONRPC_URL: str = "http://localhost:6800/jsonrpc"
 _process: asyncio.subprocess.Process | None = None
+_session: aiohttp.ClientSession | None = None
+
+
+class Aria2RPCError(Exception):
+    """Raised when aria2c JSON-RPC endpoint returns an error object.
+
+    Attributes:
+        code: JSON-RPC error code from the response.
+        message: Human-readable error description from the response.
+    """
+
+    def __init__(self, code: int, message: str) -> None:
+        """Initialises the error with code and message from the JSON-RPC response.
+
+        Args:
+            code: JSON-RPC error code.
+            message: Human-readable error description.
+        """
+        super().__init__(f"aria2 RPC error {code}: {message}")
+        self.code: int = code
+        self.message: str = message
 
 
 def is_available() -> bool:
@@ -58,7 +82,7 @@ async def start_daemon() -> None:
     Returns:
         None
     """
-    global _process, ARIA2_AVAILABLE  # noqa: PLW0603
+    global _process, _session, ARIA2_AVAILABLE  # noqa: PLW0603
 
     aria2c_bin = await asyncio.to_thread(shutil.which, "aria2c")
     if aria2c_bin is None:
@@ -89,16 +113,16 @@ async def start_daemon() -> None:
         ARIA2_AVAILABLE = False
         return
 
+    _session = aiohttp.ClientSession()
+
     # Verify the RPC endpoint is reachable (retry a few times).
     for attempt in range(1, 6):
         try:
-            await asyncio.to_thread(
-                lambda: xmlrpc.client.ServerProxy(_RPC_URL).aria2.getVersion()
-            )
+            await _json_rpc("aria2.getVersion", [], timeout=2.0)
             ARIA2_AVAILABLE = True
             logger.info("aria2c daemon started on port 6800 (pid=%d)", _process.pid)
             return
-        except (ConnectionRefusedError, OSError):
+        except (aiohttp.ClientError, OSError, TimeoutError):
             await asyncio.sleep(0.4 * attempt)
 
     logger.error("aria2c process started but RPC is unreachable after retries.")
@@ -112,7 +136,11 @@ async def stop_daemon() -> None:
     Returns:
         None
     """
-    global _process, ARIA2_AVAILABLE  # noqa: PLW0603
+    global _process, _session, ARIA2_AVAILABLE  # noqa: PLW0603
+
+    if _session is not None:
+        await _session.close()
+        _session = None
 
     if _process is not None:
         try:
@@ -135,7 +163,7 @@ async def stop_daemon() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Async RPC helpers (all non-blocking via asyncio.to_thread)
+# Async RPC helpers (fully non-blocking via aiohttp JSON-RPC)
 # ---------------------------------------------------------------------------
 
 
@@ -152,13 +180,53 @@ class Aria2Status(TypedDict, total=False):
     errorMessage: str
 
 
-def _rpc_proxy() -> xmlrpc.client.ServerProxy:
-    """Returns a fresh XML-RPC proxy for the local aria2c daemon.
+async def _json_rpc(
+    method: str,
+    params: Sequence[object],
+    *,
+    timeout: float = 10.0,
+) -> object:
+    """Sends a JSON-RPC 2.0 request to the aria2c daemon and returns the result.
+
+    Args:
+        method: aria2 JSON-RPC method name, e.g. ``"aria2.addUri"``.
+        params: Positional parameters for the method.
+        timeout: Request timeout in seconds.  Defaults to ``10.0``.
 
     Returns:
-        Configured ``ServerProxy`` instance.
+        The ``"result"`` value from the JSON-RPC response.
+
+    Raises:
+        Aria2RPCError: If the response contains a JSON-RPC ``"error"`` field.
+        TimeoutError: If the request exceeds ``timeout`` seconds.
+        aiohttp.ClientError: On network-level failures.
+        RuntimeError: If the aiohttp session has not been initialised.
     """
-    return xmlrpc.client.ServerProxy(_RPC_URL)
+    if _session is None:
+        raise RuntimeError(
+            "aiohttp session is not initialised; aria2c daemon may not be running"
+        )
+
+    payload: dict[str, object] = {
+        "jsonrpc": "2.0",
+        "id": str(uuid.uuid4()),
+        "method": method,
+        "params": list(params),
+    }
+
+    async with asyncio.timeout(timeout):
+        async with _session.post(_JSONRPC_URL, json=payload) as resp:
+            resp.raise_for_status()
+            data = cast(dict[str, object], await resp.json())
+
+    if "error" in data:
+        err = cast(dict[str, object], data["error"])
+        raise Aria2RPCError(
+            code=cast(int, err.get("code", -1)),
+            message=str(err.get("message", "unknown error")),
+        )
+
+    return data.get("result")
 
 
 async def add_uri(url: str) -> str:
@@ -175,14 +243,9 @@ async def add_uri(url: str) -> str:
     Returns:
         The GID string assigned by aria2c.
     """
-
-    def _call() -> str:
-        proxy = _rpc_proxy()
-        gid = cast(str, proxy.aria2.addUri([url]))
-        return gid
-
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_call), timeout=10.0)
+        result = await _json_rpc("aria2.addUri", [[url]])
+        return str(result)
     except asyncio.TimeoutError as exc:
         raise TimeoutError("aria2c RPC timed out while adding URI") from exc
 
@@ -199,19 +262,14 @@ async def remove_download(gid: str) -> None:
     Returns:
         None
     """
-
-    def _call() -> None:
-        proxy = _rpc_proxy()
-        try:
-            proxy.aria2.remove(gid)
-        except xmlrpc.client.Fault:
-            try:
-                proxy.aria2.forceRemove(gid)
-            except xmlrpc.client.Fault:
-                pass
-
     try:
-        await asyncio.wait_for(asyncio.to_thread(_call), timeout=10.0)
+        try:
+            await _json_rpc("aria2.remove", [gid])
+        except Aria2RPCError:
+            try:
+                await _json_rpc("aria2.forceRemove", [gid])
+            except Aria2RPCError:
+                pass
     except asyncio.TimeoutError as exc:
         raise TimeoutError("aria2c RPC timed out while cancelling download") from exc
 
@@ -225,12 +283,12 @@ async def tell_status(gid: str) -> Aria2Status:
     Returns:
         ``Aria2Status`` dict with progress fields.
     """
-
-    def _call() -> Aria2Status:
-        proxy = _rpc_proxy()
-        raw = cast(dict[str, object], proxy.aria2.tellStatus(gid))
-        files_raw = raw.get("files", [])
-        files = cast(list[dict[str, object]], files_raw)
+    try:
+        raw = cast(
+            dict[str, object],
+            await _json_rpc("aria2.tellStatus", [gid], timeout=5.0),
+        )
+        files = cast(list[dict[str, object]], raw.get("files", []))
         return Aria2Status(
             gid=str(raw.get("gid", "")),
             status=str(raw.get("status", "")),
@@ -241,9 +299,6 @@ async def tell_status(gid: str) -> Aria2Status:
             errorCode=str(raw.get("errorCode", "")),
             errorMessage=str(raw.get("errorMessage", "")),
         )
-
-    try:
-        return await asyncio.wait_for(asyncio.to_thread(_call), timeout=5.0)
     except asyncio.TimeoutError as exc:
         raise TimeoutError(
             f"aria2c RPC timed out while querying status for {gid}"
@@ -256,14 +311,14 @@ async def tell_active() -> list[Aria2Status]:
     Returns:
         List of ``Aria2Status`` dicts.
     """
-
-    def _call() -> list[Aria2Status]:
-        proxy = _rpc_proxy()
-        raw_list = cast(list[dict[str, object]], proxy.aria2.tellActive())
+    try:
+        raw_list = cast(
+            list[dict[str, object]],
+            await _json_rpc("aria2.tellActive", [], timeout=5.0),
+        )
         results: list[Aria2Status] = []
         for raw in raw_list:
-            files_raw = raw.get("files", [])
-            files = cast(list[dict[str, object]], files_raw)
+            files = cast(list[dict[str, object]], raw.get("files", []))
             results.append(
                 Aria2Status(
                     gid=str(raw.get("gid", "")),
@@ -277,9 +332,6 @@ async def tell_active() -> list[Aria2Status]:
                 ),
             )
         return results
-
-    try:
-        return await asyncio.wait_for(asyncio.to_thread(_call), timeout=5.0)
     except asyncio.TimeoutError as exc:
         raise TimeoutError(
             "aria2c RPC timed out while querying active downloads"
@@ -297,13 +349,10 @@ async def health_check() -> bool:
         ``False`` if the daemon is unavailable after the restart attempt.
     """
 
-    def _call() -> None:
-        _rpc_proxy().aria2.getVersion()
-
     try:
-        await asyncio.wait_for(asyncio.to_thread(_call), timeout=5.0)
+        await _json_rpc("aria2.getVersion", [], timeout=5.0)
         return True
-    except (asyncio.TimeoutError, ConnectionRefusedError, OSError):
+    except (asyncio.TimeoutError, aiohttp.ClientError, OSError):
         logger.warning("aria2c health check failed; attempting restart...")
 
     await stop_daemon()
