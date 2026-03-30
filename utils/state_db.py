@@ -79,6 +79,15 @@ async def init_db() -> None:
         )
         """
     )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS restart_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL
+        )
+        """
+    )
     await conn.commit()
 
 
@@ -273,3 +282,51 @@ async def get_all_disabled_plugins() -> list[str]:
     ) as cursor:
         rows = await cursor.fetchall()
     return [row[0] for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# Restart state
+# ---------------------------------------------------------------------------
+
+
+async def save_restart_message(chat_id: int, message_id: int) -> None:
+    """Persists the chat and message IDs of the "Restarting…" reply.
+
+    Uses INSERT OR REPLACE so any previous pending state is overwritten.
+    The single allowed row is enforced by the ``id = 1`` CHECK constraint.
+
+    Args:
+        chat_id: Telegram chat ID where the restart command was issued.
+        message_id: ID of the bot's "Restarting bot..." reply message.
+
+    Returns:
+        None
+    """
+    conn = await _get_conn()
+    await conn.execute(
+        """
+        INSERT OR REPLACE INTO restart_state (id, chat_id, message_id)
+        VALUES (1, ?, ?)
+        """,
+        (chat_id, message_id),
+    )
+    await conn.commit()
+
+
+async def pop_restart_message() -> tuple[int, int] | None:
+    """Reads and removes the pending restart state from the database.
+
+    Returns:
+        A ``(chat_id, message_id)`` tuple if a pending state exists,
+        or ``None`` if no restart is pending.
+    """
+    conn = await _get_conn()
+    async with conn.execute(
+        "SELECT chat_id, message_id FROM restart_state WHERE id = 1"
+    ) as cursor:
+        row = await cursor.fetchone()
+    if row is None:
+        return None
+    await conn.execute("DELETE FROM restart_state WHERE id = 1")
+    await conn.commit()
+    return (int(row[0]), int(row[1]))

@@ -9,6 +9,7 @@ from pyrogram.types import Message
 
 from core.filters import admin_filter
 from core.handler import command
+from utils.state_db import save_restart_message
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,8 @@ async def restart_command(client: Client, message: Message) -> None:
     Returns:
         None
     """
-    await message.reply_text("Restarting bot...")
+    reply = await message.reply_text("Restarting bot...")
     logger.info("Restart command received. Restarting bot...")
+    await save_restart_message(message.chat.id, reply.id)
     setattr(client, "wants_restart", True)
     os.kill(os.getpid(), signal.SIGTERM)

@@ -15,7 +15,7 @@ from core.config import API_ID, API_HASH, BOT_TOKEN
 from plugins import load_plugins
 from core.handler import register_handlers
 from utils.aria2_client import start_daemon, stop_daemon
-from utils.state_db import close_db, init_db
+from utils.state_db import close_db, init_db, pop_restart_message
 
 logging.basicConfig(
     level=logging.INFO,
@@ -78,6 +78,8 @@ async def _startup(app: Client) -> None:
     await start_daemon()  # Non-fatal; sets ARIA2_AVAILABLE = False on failure.
     load_plugins()
     register_handlers(app)
+    # A successful startup means we are not in a crash loop; reset the counter.
+    os.environ.pop(_RESTART_COUNT_ENV, None)
 
 
 async def _shutdown() -> None:
@@ -135,6 +137,23 @@ async def main() -> _ExitReason:
     try:
         async with app:
             logger.info("Bot is running.")
+            restart_info = await pop_restart_message()
+            if restart_info is not None:
+                chat_id, message_id = restart_info
+                try:
+                    await app.edit_message_text(
+                        chat_id, message_id, "Bot restarted successfully."
+                    )
+                except Exception:
+                    try:
+                        await app.send_message(
+                            chat_id, "Bot restarted successfully."
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Could not send restart confirmation to chat %d",
+                            chat_id,
+                        )
             await stop_event.wait()
         if getattr(app, "wants_restart", False):
             exit_reason = _ExitReason.RESTART
