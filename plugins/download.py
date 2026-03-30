@@ -284,9 +284,10 @@ async def _monitor_download(
                 state.entries[gid]["status"] = "cancelled"
             await _refresh_status_message(client, chat_id, state)
         # Best-effort aria2c cleanup so partial files are removed.
+        # Suppress all errors: /cancel may have already removed this GID.
         try:
             await remove_download(gid)
-        except (TimeoutError, OSError):
+        except Exception:
             pass
 
     except Exception as exc:
@@ -441,6 +442,24 @@ async def download_command(client: Client, message: Message) -> None:
     )
 
 
+async def _reap_task(task: asyncio.Task[None]) -> None:
+    """Awaits a cancelled task and suppresses all exceptions.
+
+    Used as a fire-and-forget wrapper so the monitor task's ``finally``
+    block runs to completion without blocking the caller.
+
+    Args:
+        task: The already-cancelled ``asyncio.Task`` to await.
+
+    Returns:
+        None
+    """
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
 @command(
     "cancel",
     category="Media",
@@ -513,28 +532,28 @@ async def cancel_command(client: Client, message: Message) -> None:
             await message.reply_text("❌ You can only cancel your own downloads.")
             return
 
+    # 1. Cancel via aria2c RPC first — authority for the cancel action.
+    try:
+        await remove_download(full_gid)
+    except Exception as exc:
+        await message.reply_text(f"❌ **Failed to cancel download:**\n`{exc}`")
+        return
+
+    # 2. Reply immediately — user sees confirmation without waiting for cleanup.
+    await message.reply_text(f"🚫 Download `{full_gid[:8]}` cancelled.")
+
+    # 3. Fire-and-forget task teardown so the monitor's finally block still runs.
     task = state.tasks.get(full_gid)
     if task is not None and not task.done():
-        # Cancel the monitor task — this interrupts send_document for uploads
-        # and triggers the CancelledError handler which cleans everything up.
         task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
+        asyncio.create_task(_reap_task(task))
     else:
-        # Fallback: download not yet started or task already finished.
-        try:
-            await remove_download(full_gid)
-        except (TimeoutError, OSError):
-            pass
+        # No live task: update state directly (fast path).
         async with state.lock:
             if full_gid in state.entries:
                 state.entries[full_gid]["status"] = "cancelled"
             state.last_edit = 0.0
             await _refresh_status_message(client, chat_id, state)
-
-    await message.reply_text(f"🚫 Download `{full_gid[:8]}` cancelled.")
 
 
 async def _cancel_all(
@@ -569,9 +588,35 @@ async def _cancel_all(
         await message.reply_text("ℹ️ No active downloads to cancel.")
         return
 
+    # 1. Cancel all GIDs via aria2c RPC concurrently.
+    rpc_results = await asyncio.gather(
+        *[remove_download(gid) for gid in targets],
+        return_exceptions=True,
+    )
+
+    cancelled_gids: list[str] = []
+    for gid, result in zip(targets, rpc_results):
+        if isinstance(result, BaseException):
+            logger.warning("Failed to cancel GID %s via RPC: %s", gid, result)
+        else:
+            cancelled_gids.append(gid)
+
+    if not cancelled_gids:
+        errors = ", ".join(
+            str(r) for r in rpc_results if isinstance(r, BaseException)
+        )
+        await message.reply_text(
+            f"❌ **Failed to cancel all downloads:**\n`{errors}`"
+        )
+        return
+
+    # 2. Reply immediately with the count of successfully cancelled downloads.
+    await message.reply_text(f"🚫 Cancelled {len(cancelled_gids)} download(s).")
+
+    # 3. Fire-and-forget task teardown for GIDs with a live monitor task.
     live_tasks: list[asyncio.Task[None]] = []
     no_task_gids: list[str] = []
-    for gid in targets:
+    for gid in cancelled_gids:
         task = state.tasks.get(gid)
         if task is not None and not task.done():
             task.cancel()
@@ -579,16 +624,10 @@ async def _cancel_all(
         else:
             no_task_gids.append(gid)
 
-    if live_tasks:
-        await asyncio.gather(*live_tasks, return_exceptions=True)
+    for task in live_tasks:
+        asyncio.create_task(_reap_task(task))
 
-    # Fallback for any GIDs without a live task.
-    for gid in no_task_gids:
-        try:
-            await remove_download(gid)
-        except (TimeoutError, OSError):
-            pass
-
+    # Update state for GIDs whose monitor task is already gone.
     if no_task_gids:
         async with state.lock:
             for gid in no_task_gids:
@@ -596,5 +635,3 @@ async def _cancel_all(
                     state.entries[gid]["status"] = "cancelled"
             state.last_edit = 0.0
             await _refresh_status_message(client, chat_id, state)
-
-    await message.reply_text(f"🚫 Cancelled {len(targets)} download(s).")
