@@ -380,6 +380,7 @@ class DownloadEntry(TypedDict):
     gid: str
     url: str
     user_id: int
+    command_message_id: int
     status: EntryStatus
     filename: str
     progress_pct: float

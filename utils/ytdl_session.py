@@ -23,6 +23,7 @@ class YtdlSession(TypedDict, total=False):
     type: Literal["audio", "video"]
     info: dict[str, object]
     user_id: int
+    command_message_id: int
 
 
 class YtSearchSession(TypedDict):

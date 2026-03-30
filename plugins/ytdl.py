@@ -137,6 +137,7 @@ async def ytdl_command(client: Client, message: Message) -> None:
             "url": input_text,
             "timestamp": time.time(),
             "user_id": message.from_user.id,
+            "command_message_id": message.id,
         }
 
         keyboard = InlineKeyboardMarkup(
@@ -575,6 +576,7 @@ async def _execute_download(
         None
     """
     ytdl_state = get_ytdl_state(client)
+    _cmd_msg_id: int | None = ytdl_state[short_id].get("command_message_id")
 
     await safe_edit_status_message(
         query.message,
@@ -654,36 +656,71 @@ async def _execute_download(
         _height: int | None = dl_info.get("height")
 
         if is_audio:
-            await client.send_audio(
-                chat_id=query.message.chat.id,
-                audio=file_path,
-                file_name=file_name,
-                caption=f"🎵 **{dl_info['title']}**",
-                # Pyrogram defaults: duration=0, performer=None, title=None,
-                # thumb=None.  The stubs are stricter than the implementation.
-                duration=_duration if _duration is not None else 0,
-                performer=_performer,  # pyright: ignore[reportArgumentType]
-                title=_track_title,  # pyright: ignore[reportArgumentType]
-                thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
-                progress=upload_progress,
-                progress_args=(query.message, state),
-            )
+            try:
+                await client.send_audio(
+                    chat_id=query.message.chat.id,
+                    audio=file_path,
+                    file_name=file_name,
+                    caption=f"🎵 **{dl_info['title']}**",
+                    # Pyrogram defaults: duration=0, performer=None, title=None,
+                    # thumb=None.  The stubs are stricter than the implementation.
+                    duration=_duration if _duration is not None else 0,
+                    performer=_performer,  # pyright: ignore[reportArgumentType]
+                    title=_track_title,  # pyright: ignore[reportArgumentType]
+                    thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
+                    reply_to_message_id=_cmd_msg_id,
+                    progress=upload_progress,
+                    progress_args=(query.message, state),
+                )
+            except Exception:
+                # Original command message is gone or unreachable — send
+                # the file as a plain (non-reply) message.
+                await client.send_audio(
+                    chat_id=query.message.chat.id,
+                    audio=file_path,
+                    file_name=file_name,
+                    caption=f"🎵 **{dl_info['title']}**",
+                    duration=_duration if _duration is not None else 0,
+                    performer=_performer,  # pyright: ignore[reportArgumentType]
+                    title=_track_title,  # pyright: ignore[reportArgumentType]
+                    thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
+                    progress=upload_progress,
+                    progress_args=(query.message, state),
+                )
         else:
-            await client.send_video(
-                chat_id=query.message.chat.id,
-                video=file_path,
-                file_name=file_name,
-                caption=f"🎥 **{dl_info['title']}**",
-                # Pyrogram defaults: duration=0, width=0, height=0, thumb=None.
-                # The stubs are stricter than the implementation.
-                duration=_duration if _duration is not None else 0,
-                width=_width if _width is not None else 0,
-                height=_height if _height is not None else 0,
-                supports_streaming=True,
-                thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
-                progress=upload_progress,
-                progress_args=(query.message, state),
-            )
+            try:
+                await client.send_video(
+                    chat_id=query.message.chat.id,
+                    video=file_path,
+                    file_name=file_name,
+                    caption=f"🎥 **{dl_info['title']}**",
+                    # Pyrogram defaults: duration=0, width=0, height=0, thumb=None.
+                    # The stubs are stricter than the implementation.
+                    duration=_duration if _duration is not None else 0,
+                    width=_width if _width is not None else 0,
+                    height=_height if _height is not None else 0,
+                    supports_streaming=True,
+                    thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
+                    reply_to_message_id=_cmd_msg_id,
+                    progress=upload_progress,
+                    progress_args=(query.message, state),
+                )
+            except Exception:
+                # Original command message is gone or unreachable — send
+                # the file as a plain (non-reply) message.
+                await client.send_video(
+                    chat_id=query.message.chat.id,
+                    video=file_path,
+                    file_name=file_name,
+                    caption=f"🎥 **{dl_info['title']}**",
+                    duration=_duration if _duration is not None else 0,
+                    width=_width if _width is not None else 0,
+                    height=_height if _height is not None else 0,
+                    supports_streaming=True,
+                    thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
+                    progress=upload_progress,
+                    progress_args=(query.message, state),
+                )
 
         await safe_edit_status_message(query.message, "✅ **Completed**")
         logger.info("[%s] phase=completed", short_id)
@@ -958,10 +995,12 @@ async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> Non
         return
 
     ytdl_short_id = uuid.uuid4().hex[:8]
+    _origin_id = query.message.reply_to_message_id or query.message.id
     ytdl_state[ytdl_short_id] = {
         "url": video_url,
         "timestamp": time.time(),
         "user_id": query.from_user.id,
+        "command_message_id": _origin_id,
     }
 
     keyboard = InlineKeyboardMarkup(

@@ -77,6 +77,9 @@ bot_state.db
 # Telegram session files
 *.session
 
+# Cookies file
+cookies.txt
+
 # OS generated files
 .DS_Store
 .DS_Store?

@@ -94,6 +94,7 @@ async def _refresh_status_message(
     client: Client,
     chat_id: int,
     state: ChatDownloadState,
+    reply_to_message_id: int | None = None,
 ) -> None:
     """Rebuilds and edits the consolidated status message for a chat.
 
@@ -104,6 +105,9 @@ async def _refresh_status_message(
         client: Active bot client.
         chat_id: Target chat identifier.
         state: Per-chat download state.
+        reply_to_message_id: When set, the new status message is sent as a
+            reply to this message ID.  Only used when creating a fresh
+            status message (``state.status_message is None``).
 
     Returns:
         None
@@ -116,7 +120,11 @@ async def _refresh_status_message(
     if state.status_message is not None:
         await safe_edit_status_message(state.status_message, text)
     else:
-        state.status_message = await client.send_message(chat_id, text)
+        state.status_message = await client.send_message(
+            chat_id,
+            text,
+            reply_to_message_id=reply_to_message_id,
+        )
     state.last_edit = now
 
 
@@ -257,13 +265,33 @@ async def _monitor_download(
 
                 safe_name = os.path.basename(file_path).replace("/", "_")
 
-                await client.send_document(
-                    chat_id=chat_id,
-                    document=file_path,
-                    file_name=safe_name,
-                    caption=f"📥 **{safe_name}**",
-                    progress=_on_upload_progress,
-                )
+                # Read the originating command message ID before the upload
+                # so we can reply to it once the file is sent.
+                _cmd_msg_id: int | None = None
+                async with state.lock:
+                    _cmd_entry = state.entries.get(gid)
+                    if _cmd_entry is not None:
+                        _cmd_msg_id = _cmd_entry["command_message_id"]
+
+                try:
+                    await client.send_document(
+                        chat_id=chat_id,
+                        document=file_path,
+                        file_name=safe_name,
+                        caption=f"📥 **{safe_name}**",
+                        reply_to_message_id=_cmd_msg_id,
+                        progress=_on_upload_progress,
+                    )
+                except Exception:
+                    # Original command message is gone or unreachable — send
+                    # the file as a plain (non-reply) message.
+                    await client.send_document(
+                        chat_id=chat_id,
+                        document=file_path,
+                        file_name=safe_name,
+                        caption=f"📥 **{safe_name}**",
+                        progress=_on_upload_progress,
+                    )
 
                 async with state.lock:
                     if gid in state.entries:
@@ -409,6 +437,7 @@ async def download_command(client: Client, message: Message) -> None:
         "gid": gid,
         "url": url,
         "user_id": user_id,
+        "command_message_id": message.id,
         "status": "pending",
         "filename": initial_name,
         "progress_pct": 0.0,
@@ -427,9 +456,23 @@ async def download_command(client: Client, message: Message) -> None:
     state = get_chat_state(chat_id)
     async with state.lock:
         state.entries[gid] = entry
-        # Force immediate edit for the new addition.
+        # Delete the existing status message so the new one becomes a reply
+        # to the /download command, keeping the status anchored to the
+        # request that triggered it.
+        if state.status_message is not None:
+            try:
+                await state.status_message.delete()
+            except Exception:
+                pass
+            state.status_message = None
+        # Force immediate send for the new addition.
         state.last_edit = 0.0
-        await _refresh_status_message(client, chat_id, state)
+        await _refresh_status_message(
+            client,
+            chat_id,
+            state,
+            reply_to_message_id=message.id,
+        )
 
     # Spawn a per-GID monitoring task and store the handle for cancellation.
     state.tasks[gid] = asyncio.create_task(_monitor_download(client, chat_id, gid))
