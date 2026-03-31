@@ -657,7 +657,6 @@ async def _execute_download(
 
         if is_audio:
             try:
-                # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                 await client.send_audio(
                     chat_id=query.message.chat.id,
                     audio=file_path,
@@ -676,7 +675,6 @@ async def _execute_download(
             except Exception:
                 # Original command message is gone or unreachable — send
                 # the file as a plain (non-reply) message.
-                # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                 await client.send_audio(
                     chat_id=query.message.chat.id,
                     audio=file_path,
@@ -691,7 +689,6 @@ async def _execute_download(
                 )
         else:
             try:
-                # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                 await client.send_video(
                     chat_id=query.message.chat.id,
                     video=file_path,
@@ -711,7 +708,6 @@ async def _execute_download(
             except Exception:
                 # Original command message is gone or unreachable — send
                 # the file as a plain (non-reply) message.
-                # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                 await client.send_video(
                     chat_id=query.message.chat.id,
                     video=file_path,
