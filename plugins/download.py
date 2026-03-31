@@ -307,16 +307,20 @@ async def _monitor_download(
                     await _refresh_status_message(client, chat_id, state)
 
     except asyncio.CancelledError:
+        _was_uploading: bool = False
         async with state.lock:
             if gid in state.entries:
+                _was_uploading = state.entries[gid].get("status") == "uploading"
                 state.entries[gid]["status"] = "cancelled"
             await _refresh_status_message(client, chat_id, state)
-        # Best-effort aria2c cleanup so partial files are removed.
-        # Suppress all errors: /cancel may have already removed this GID.
-        try:
-            await remove_download(gid)
-        except Exception:
-            pass
+        # Only attempt aria2c cleanup for downloads that were still active.
+        # During the uploading phase the GID is already complete in aria2c;
+        # calling remove_download would return HTTP 400.
+        if not _was_uploading:
+            try:
+                await remove_download(gid)
+            except Exception:
+                pass
 
     except Exception as exc:
         logger.error("[%s] monitor error: %s", gid, exc, exc_info=True)
@@ -570,14 +574,18 @@ async def cancel_command(client: Client, message: Message) -> None:
             if entry["user_id"] != user_id and not is_admin:
                 await message.reply_text("❌ You can only cancel your own downloads.")
                 return
+            entry_status: str = entry["status"]
 
     if matches:
-        # 1. Cancel via aria2c RPC first — authority for the cancel action.
-        try:
-            await remove_download(full_gid_dl)
-        except Exception as exc:
-            await message.reply_text(f"❌ **Failed to cancel download:**\n`{exc}`")
-            return
+        # 1. Cancel via aria2c RPC — only needed while the download is still
+        #    active. During the uploading phase aria2c already considers the
+        #    GID complete and returns HTTP 400 on remove/forceRemove.
+        if entry_status != "uploading":
+            try:
+                await remove_download(full_gid_dl)
+            except Exception as exc:
+                await message.reply_text(f"❌ **Failed to cancel download:**\n`{exc}`")
+                return
 
         # 2. Reply immediately — user sees confirmation without waiting for cleanup.
         await message.reply_text(f"🚫 Download `{full_gid_dl[:8]}` cancelled.")

@@ -305,6 +305,34 @@ async def tell_status(gid: str) -> Aria2Status:
         ) from exc
 
 
+async def get_option(gid: str) -> dict[str, str]:
+    """Returns the current download options for a GID.
+
+    Calls ``aria2.getOption`` and returns the result as a flat string dict.
+    The ``out`` key, when set, contains the filename that aria2c will write
+    (honouring a ``Content-Disposition`` header if the server sent one).
+
+    Args:
+        gid: Download GID.
+
+    Returns:
+        Dict of option names to their string values.
+
+    Raises:
+        TimeoutError: If the RPC call exceeds the 5-second timeout.
+    """
+    try:
+        raw = cast(
+            dict[str, str],
+            await _json_rpc("aria2.getOption", [gid], timeout=5.0),
+        )
+        return raw
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(
+            f"aria2c RPC timed out while querying options for {gid}"
+        ) from exc
+
+
 async def tell_active() -> list[Aria2Status]:
     """Returns status dicts for all currently active downloads.
 

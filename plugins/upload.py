@@ -5,7 +5,6 @@ import logging
 import os
 import threading
 import time
-import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -26,6 +25,7 @@ from utils.download_upload import (
 from utils.aria2_client import (
     Aria2Status,
     add_uri,
+    get_option,
     is_available,
     remove_download,
     tell_status,
@@ -306,8 +306,24 @@ async def _run_upload(
 
                 try:
                     gid = await add_uri(path_arg)
+
+                    # Resolve filename from aria2c RPC — honours Content-Disposition.
+                    try:
+                        opts = await get_option(gid)
+                        out_name = opts.get("out", "").strip()
+                        if out_name:
+                            file_name = out_name
+                        else:
+                            init_status = await tell_status(gid)
+                            init_files = init_status.get("files") or []
+                            if init_files:
+                                raw_path = str(init_files[0].get("path", ""))
+                                file_name = Path(raw_path).name if raw_path else ""
+                    except Exception:  # noqa: BLE001
+                        pass  # Polling loop will update file_name once available.
+
                     await status_msg.edit_text(
-                        f"🌐 **Downloading from URL...**\n\n`{file_name}`\n\n{_cancel_footer}"
+                        f"🌐 **Downloading from URL...**\n\n{_cancel_footer}"
                     )
 
                     final_aria2_status: Aria2Status = {}  # type: ignore[assignment]
@@ -333,7 +349,7 @@ async def _run_upload(
                             if isinstance(first_file, dict):
                                 fp = first_file.get("path")
                                 if isinstance(fp, str) and fp:
-                                    file_name = os.path.basename(fp) or file_name
+                                    file_name = Path(fp).name or file_name
 
                         if aria2_state in {"complete", "error", "removed"}:
                             break
