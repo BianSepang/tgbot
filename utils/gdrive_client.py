@@ -321,7 +321,6 @@ async def upload_to_drive(
             },
             headers={
                 "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
                 "X-Upload-Content-Type": resolved_mime,
                 "X-Upload-Content-Length": str(total_bytes),
             },
@@ -392,10 +391,7 @@ async def set_public_permission(file_id: str) -> None:
         async with session.post(
             f"{_DRIVE_FILES_URL}/{file_id}/permissions",
             params={"supportsAllDrives": "true", "fields": "id"},
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
+            headers={"Authorization": f"Bearer {token}"},
             json={"type": "anyone", "role": "reader"},
         ) as resp:
             if resp.status not in (200, 201):
