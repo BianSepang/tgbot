@@ -548,19 +548,14 @@ async def cancel_command(client: Client, message: Message) -> None:
         await _cancel_all(client, message, chat_id, state, user_id, is_admin)
         return
 
-    # --- /cancel <gid> (prefix match) ---
+    # --- /cancel <gid> (prefix match against aria2 downloads) ---
+    full_gid_dl: str = ""
     async with state.lock:
         matches = [
             (full_gid, entry)
             for full_gid, entry in state.entries.items()
             if full_gid.startswith(arg)
         ]
-
-        if not matches:
-            await message.reply_text(
-                f"❌ No active download with GID `{arg}` in this chat."
-            )
-            return
 
         if len(matches) > 1:
             lines = "\n".join(f"• `{g[:8]}` — {e['filename']}" for g, e in matches)
@@ -570,33 +565,63 @@ async def cancel_command(client: Client, message: Message) -> None:
             )
             return
 
-        full_gid, entry = matches[0]
-        if entry["user_id"] != user_id and not is_admin:
-            await message.reply_text("❌ You can only cancel your own downloads.")
+        if matches:
+            full_gid_dl, entry = matches[0]
+            if entry["user_id"] != user_id and not is_admin:
+                await message.reply_text("❌ You can only cancel your own downloads.")
+                return
+
+    if matches:
+        # 1. Cancel via aria2c RPC first — authority for the cancel action.
+        try:
+            await remove_download(full_gid_dl)
+        except Exception as exc:
+            await message.reply_text(f"❌ **Failed to cancel download:**\n`{exc}`")
             return
 
-    # 1. Cancel via aria2c RPC first — authority for the cancel action.
-    try:
-        await remove_download(full_gid)
-    except Exception as exc:
-        await message.reply_text(f"❌ **Failed to cancel download:**\n`{exc}`")
+        # 2. Reply immediately — user sees confirmation without waiting for cleanup.
+        await message.reply_text(f"🚫 Download `{full_gid_dl[:8]}` cancelled.")
+
+        # 3. Fire-and-forget task teardown so the monitor's finally block still runs.
+        dl_task = state.tasks.get(full_gid_dl)
+        if dl_task is not None and not dl_task.done():
+            dl_task.cancel()
+            asyncio.create_task(_reap_task(dl_task))
+        else:
+            # No live task: update state directly (fast path).
+            async with state.lock:
+                if full_gid_dl in state.entries:
+                    state.entries[full_gid_dl]["status"] = "cancelled"
+                state.last_edit = 0.0
+                await _refresh_status_message(client, chat_id, state)
         return
 
-    # 2. Reply immediately — user sees confirmation without waiting for cleanup.
-    await message.reply_text(f"🚫 Download `{full_gid[:8]}` cancelled.")
+    # --- /cancel <upload_id> (prefix match against active /upload operations) ---
+    from plugins.upload import cancel_upload, get_active_upload_ids  # noqa: PLC0415
 
-    # 3. Fire-and-forget task teardown so the monitor's finally block still runs.
-    task = state.tasks.get(full_gid)
-    if task is not None and not task.done():
-        task.cancel()
-        asyncio.create_task(_reap_task(task))
+    upload_ids = get_active_upload_ids(chat_id)
+    upload_matches = [uid for uid in upload_ids if uid.startswith(arg)]
+
+    if not upload_matches:
+        await message.reply_text(
+            f"❌ No active download or upload with ID `{arg}` in this chat."
+        )
+        return
+
+    if len(upload_matches) > 1:
+        ul_lines = "\n".join(f"• `{uid}`" for uid in upload_matches)
+        await message.reply_text(
+            f"⚠️ ID `{arg}` matches **{len(upload_matches)}** uploads."
+            f" Be more specific:\n\n{ul_lines}"
+        )
+        return
+
+    upload_id = upload_matches[0]
+    cancelled = await cancel_upload(chat_id, upload_id)
+    if cancelled:
+        await message.reply_text(f"🚫 Upload `{upload_id}` cancelled.")
     else:
-        # No live task: update state directly (fast path).
-        async with state.lock:
-            if full_gid in state.entries:
-                state.entries[full_gid]["status"] = "cancelled"
-            state.last_edit = 0.0
-            await _refresh_status_message(client, chat_id, state)
+        await message.reply_text(f"❌ Upload `{upload_id}` is no longer active.")
 
 
 async def _cancel_all(

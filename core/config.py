@@ -24,6 +24,13 @@ class YtdlConfig(TypedDict, total=False):
     cookies_file: str
 
 
+class GdriveConfig(TypedDict, total=False):
+    """Shape of the ``[gdrive]`` section in config.toml."""
+
+    service_account_file: str
+    folder_id: str
+
+
 # Load configuration
 try:
     with open("config.toml", "rb") as f:
@@ -67,3 +74,22 @@ else:
             _resolved_cookies_path,
         )
     YTDL_COOKIES_FILE = None
+
+GDRIVE_CONFIG: GdriveConfig = cast(GdriveConfig, config.get("gdrive", {}))
+
+_raw_sa_path: str | None = GDRIVE_CONFIG.get("service_account_file")
+if _raw_sa_path is not None:
+    _resolved_sa_path: str = os.path.abspath(_raw_sa_path)
+    if os.path.isfile(_resolved_sa_path):
+        GDRIVE_SERVICE_ACCOUNT_FILE: str | None = _resolved_sa_path
+    else:
+        logger.warning(
+            "service_account_file '%s' configured in [gdrive] but not found on disk. "
+            "Google Drive uploads will be unavailable.",
+            _resolved_sa_path,
+        )
+        GDRIVE_SERVICE_ACCOUNT_FILE = None
+else:
+    GDRIVE_SERVICE_ACCOUNT_FILE = None
+
+GDRIVE_FOLDER_ID: str | None = GDRIVE_CONFIG.get("folder_id") or None

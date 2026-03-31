@@ -80,6 +80,9 @@ bot_state.db
 # Cookies file
 cookies.txt
 
+# Google drive service account
+service_account.json
+
 # OS generated files
 .DS_Store
 .DS_Store?
