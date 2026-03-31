@@ -5,7 +5,6 @@ import logging
 import os
 import signal
 import sys
-import types
 from enum import Enum, auto
 
 from pyrogram import Client
@@ -102,54 +101,12 @@ async def _shutdown() -> None:
         logger.error("Error closing database connection: %s", exc)
 
 
-def _patch_upload_chunk_size() -> None:
-    """Monkey-patch Pyrogram's upload chunk size to avoid SaveBigFilePart flood-waits.
-
-    By default Pyrogram sends 512 KB per upload.SaveBigFilePart call. Under a
-    fast connection Telegram throttles these bursts with FLOOD_WAIT_1, which
-    Pyrogram auto-sleeps through while emitting a noisy WARNING. Reducing the
-    chunk to 128 KB spreads the same bytes across more, smaller RPC calls and
-    stays within Telegram's comfortable per-call rate budget.
-
-    Trade-off: ~4× more RPC calls per upload, but near-zero throttle warnings
-    and a steadier, uninterrupted upload stream.
-
-    To revert: comment out the ``_patch_upload_chunk_size()`` call below.
-
-    Returns:
-        None
-    """
-    import pyrogram.methods.advanced.save_file as _sf
-
-    _ORIGINAL_CHUNK: int = 524288  # 512 * 1024 — Pyrogram default
-    _SAFE_CHUNK: int = 131072  # 128 * 1024 — avoids per-call rate limit
-
-    fn = _sf.SaveFile.save_file
-    new_consts = tuple(
-        _SAFE_CHUNK if c == _ORIGINAL_CHUNK else c for c in fn.__code__.co_consts
-    )
-    patched_code = fn.__code__.replace(co_consts=new_consts)
-    patched_fn = types.FunctionType(
-        patched_code,
-        fn.__globals__,
-        fn.__name__,
-        fn.__defaults__,
-        fn.__closure__,
-    )
-    patched_fn.__kwdefaults__ = fn.__kwdefaults__
-    patched_fn.__annotations__ = fn.__annotations__
-    _sf.SaveFile.save_file = patched_fn
-
-
 async def main() -> _ExitReason:
     """Async entrypoint: initialises services, runs the bot, and tears down.
 
     Returns:
         _ExitReason: The outcome of this run (clean, restart, or error).
     """
-    # Reduce upload chunk size from 512 KB → 128 KB so Telegram does not
-    # throttle upload.SaveBigFilePart calls at high speed (FLOOD_WAIT_1).
-    _patch_upload_chunk_size()
     app = Client(
         "my_bot",
         api_id=API_ID,
