@@ -123,7 +123,7 @@ async def _refresh_status_message(
         state.status_message = await client.send_message(
             chat_id,
             text,
-            reply_to_message_id=reply_to_message_id,
+            reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
         )
     state.last_edit = now
 
@@ -279,7 +279,7 @@ async def _monitor_download(
                         document=file_path,
                         file_name=safe_name,
                         caption=f"📥 **{safe_name}**",
-                        reply_to_message_id=_cmd_msg_id,
+                        reply_to_message_id=_cmd_msg_id,  # pyright: ignore[reportArgumentType]
                         progress=_on_upload_progress,
                     )
                 except Exception:
@@ -554,6 +554,7 @@ async def cancel_command(client: Client, message: Message) -> None:
 
     # --- /cancel <gid> (prefix match against aria2 downloads) ---
     full_gid_dl: str = ""
+    entry_status: str = ""
     async with state.lock:
         matches = [
             (full_gid, entry)

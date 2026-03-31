@@ -668,7 +668,7 @@ async def _execute_download(
                     performer=_performer,  # pyright: ignore[reportArgumentType]
                     title=_track_title,  # pyright: ignore[reportArgumentType]
                     thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
-                    reply_to_message_id=_cmd_msg_id,
+                    reply_to_message_id=_cmd_msg_id,  # pyright: ignore[reportArgumentType]
                     progress=upload_progress,
                     progress_args=(query.message, state),
                 )
@@ -701,7 +701,7 @@ async def _execute_download(
                     height=_height if _height is not None else 0,
                     supports_streaming=True,
                     thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
-                    reply_to_message_id=_cmd_msg_id,
+                    reply_to_message_id=_cmd_msg_id,  # pyright: ignore[reportArgumentType]
                     progress=upload_progress,
                     progress_args=(query.message, state),
                 )

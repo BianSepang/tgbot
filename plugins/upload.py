@@ -295,13 +295,6 @@ async def _run_upload(
                     )
                     return
 
-                # Derive filename from the URL path.
-                parsed_url = urllib.parse.urlparse(path_arg)
-                url_basename = urllib.parse.unquote(
-                    os.path.basename(parsed_url.path.rstrip("/"))
-                )
-                file_name = url_basename or "download"
-
                 url_dl_start: float = time.time()
 
                 try:

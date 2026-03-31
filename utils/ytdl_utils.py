@@ -331,8 +331,8 @@ async def fetch_formats(url: str) -> Mapping[str, object]:
     options: YdlOptions = {
         "quiet": True,
         "no_warnings": True,
-        **_cookies_opts(),  # pyright: ignore[reportArgumentType]
     }
+    options.update(cast(YdlOptions, _cookies_opts()))
 
     def _extract() -> Mapping[str, object]:
         with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
@@ -378,8 +378,8 @@ async def download_video(
         "quiet": True,
         "no_warnings": True,
         "writethumbnail": True,
-        **_cookies_opts(),  # pyright: ignore[reportArgumentType]
     }
+    options.update(cast(YdlOptions, _cookies_opts()))
 
     # Use aria2c as external downloader when available for faster downloads.
     if await asyncio.to_thread(shutil.which, "aria2c"):
@@ -571,8 +571,8 @@ async def fetch_search_results(query: str) -> Mapping[str, object]:
         "extract_flat": "in_playlist",
         "quiet": True,
         "no_warnings": True,
-        **_cookies_opts(),  # pyright: ignore[reportArgumentType]
     }
+    options.update(cast(YdlOptions, _cookies_opts()))
 
     def _search() -> dict[str, object]:
         with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
