@@ -3,13 +3,11 @@
 import asyncio
 import logging
 import os
-import threading
 import time
 import uuid
 from pathlib import Path
 
 import aiofiles.os
-from googleapiclient.errors import HttpError  # type: ignore[import-untyped]
 from pyrogram import Client
 from pyrogram.types import Message
 
@@ -155,7 +153,7 @@ async def upload_command(client: Client, message: Message) -> None:
 
     chat_id = message.chat.id
     upload_id = uuid.uuid4().hex[:8]
-    cancel_event = threading.Event()
+    cancel_event = asyncio.Event()
     status_msg = await message.reply_text(f"⏳ **Preparing...** | ID: `{upload_id}`")
     task: asyncio.Task[None] = asyncio.create_task(
         _run_upload(client, message, upload_id, status_msg, cancel_event)
@@ -169,7 +167,7 @@ async def _run_upload(
     message: Message,
     upload_id: str,
     status_msg: Message,
-    cancel_event: threading.Event,
+    cancel_event: asyncio.Event,
 ) -> None:
     """Performs the full upload pipeline for a single /upload invocation.
 
@@ -185,8 +183,8 @@ async def _run_upload(
         message: Originating command message.
         upload_id: Short hex ID shown in the status message for ``/cancel``.
         status_msg: Pre-created status message to edit throughout the job.
-        cancel_event: Threading event; set in the ``CancelledError`` handler
-            to signal the Drive upload thread to abort after its current chunk.
+        cancel_event: Async event; set in the ``CancelledError`` handler to
+            signal the Drive upload coroutine to abort after its current chunk.
 
     Returns:
         None
@@ -508,11 +506,12 @@ async def _run_upload(
         )
 
         # Fire a final progress update to ensure the bar renders at least once.
-        # For single-chunk uploads, status=None in the upload loop so the
-        # callback is never called there; this call guarantees it appears.
+        # For single-chunk uploads the callback is fired inside upload_to_drive;
+        # this create_task guarantees it appears even if it ran before our
+        # local rate-limit window opened.
         _final_size = int(result.get("size") or 0)
         if _final_size > 0:
-            await _progress(_final_size, _final_size)
+            asyncio.create_task(_progress(_final_size, _final_size))
 
         # ── Set public share permission ─────────────────────────────────────
         await safe_edit_status_message(status_msg, "⬆️ **Upload complete. Finalising...**")
@@ -546,12 +545,6 @@ async def _run_upload(
         await asyncio.sleep(1)
         await status_msg.delete()
         # Do not re-raise — let the finally block run cleanly.
-    except HttpError as exc:
-        logger.error("Google Drive API error during upload: %s", exc, exc_info=True)
-        await safe_edit_status_message(
-            status_msg,
-            f"❌ **Google Drive error:** `{exc.reason}`",
-        )
     except Exception as exc:  # noqa: BLE001
         logger.error("Unexpected upload error: %s", exc, exc_info=True)
         await safe_edit_status_message(
