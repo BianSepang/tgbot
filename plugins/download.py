@@ -29,7 +29,6 @@ from utils.aria2_client import (
 )
 from utils.download_upload import (
     cleanup_file,
-    make_throttled_progress,
     safe_edit_status_message,
 )
 from utils.ytdl_utils import validate_url
@@ -275,23 +274,25 @@ async def _monitor_download(
                         _cmd_msg_id = _cmd_entry["command_message_id"]
 
                 try:
+                    # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                     await client.send_document(
                         chat_id=chat_id,
                         document=file_path,
                         file_name=safe_name,
                         caption=f"📥 **{safe_name}**",
                         reply_to_message_id=_cmd_msg_id,
-                        progress=make_throttled_progress(_on_upload_progress),
+                        progress=_on_upload_progress,
                     )
                 except Exception:
                     # Original command message is gone or unreachable — send
                     # the file as a plain (non-reply) message.
+                    # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                     await client.send_document(
                         chat_id=chat_id,
                         document=file_path,
                         file_name=safe_name,
                         caption=f"📥 **{safe_name}**",
-                        progress=make_throttled_progress(_on_upload_progress),
+                        progress=_on_upload_progress,
                     )
 
                 async with state.lock:

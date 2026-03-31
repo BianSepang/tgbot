@@ -3,9 +3,7 @@
 import asyncio
 import logging
 import math
-import re
 import time
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -15,39 +13,6 @@ from pyrogram.types import Message
 
 
 UPLOAD_UPDATE_INTERVAL_SECONDS = 5.0
-# Seconds to sleep after each uploaded chunk to pace the upload rate and
-# prevent Telegram flood-waits on high-bandwidth connections.
-UPLOAD_CHUNK_DELAY: float = 0.4
-
-
-class _FloodWaitFilter(logging.Filter):
-    """Drops per-chunk flood-wait noise from pyrogram's session logger.
-
-    Pyrogram auto-handles ``FloodWait`` below the sleep threshold by sleeping
-    and retrying silently.  The WARNING it logs for every throttled chunk is
-    pure noise when upload speed is high.  This filter discards those records
-    while leaving all other session-level warnings intact.
-    """
-
-    _PATTERN: re.Pattern[str] = re.compile(
-        r"Waiting for \d+ seconds before continuing"
-    )
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        """Returns False to drop records that match the flood-wait pattern.
-
-        Args:
-            record: Log record to evaluate.
-
-        Returns:
-            ``False`` when the record message matches the flood-wait pattern,
-            ``True`` for all other records.
-        """
-        return not bool(self._PATTERN.search(record.getMessage()))
-
-
-# Installed once at module import time; all other session warnings pass through.
-logging.getLogger("pyrogram.session.session").addFilter(_FloodWaitFilter())
 
 
 class UploadProgressState(TypedDict):
@@ -281,38 +246,6 @@ async def safe_edit_status_message(message: Message, text: str) -> None:
         await asyncio.sleep(delay)
     except RPCError:
         pass
-
-
-def make_throttled_progress(
-    callback: Callable[..., Awaitable[None]],
-    *progress_args: object,
-) -> Callable[[int, int], Awaitable[None]]:
-    """Wraps a progress callback with a per-chunk sleep to pace uploads.
-
-    Use this instead of passing *callback* and ``progress_args`` directly to
-    ``send_document`` / ``send_video`` / ``send_audio``.  After each chunk the
-    wrapper sleeps for ``UPLOAD_CHUNK_DELAY`` seconds so the upload rate stays
-    below Telegram's flood-wait threshold on high-bandwidth connections.
-
-    Args:
-        callback: Async progress callback with signature
-            ``(current, total, *progress_args) -> None``.
-        *progress_args: Extra arguments forwarded to *callback* after
-            ``current`` and ``total``.
-
-    Returns:
-        An async ``(current, total) -> None`` callable suitable for the
-        ``progress`` argument in pyrogram send methods.  Omit
-        ``progress_args`` when using the returned wrapper—they are already
-        bound inside it.
-    """
-
-    async def _wrapper(current: int, total: int) -> None:
-        await callback(current, total, *progress_args)
-        # Pace chunk dispatch; keeps upload rate under Telegram's rate limit.
-        await asyncio.sleep(UPLOAD_CHUNK_DELAY)
-
-    return _wrapper
 
 
 async def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:

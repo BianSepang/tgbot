@@ -28,7 +28,6 @@ from utils.download_upload import (
     build_download_status_text,
     cleanup_file,
     format_duration,
-    make_throttled_progress,
     safe_edit_status_message,
     upload_progress,
 )
@@ -658,6 +657,7 @@ async def _execute_download(
 
         if is_audio:
             try:
+                # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                 await client.send_audio(
                     chat_id=query.message.chat.id,
                     audio=file_path,
@@ -670,11 +670,13 @@ async def _execute_download(
                     title=_track_title,  # pyright: ignore[reportArgumentType]
                     thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
                     reply_to_message_id=_cmd_msg_id,
-                    progress=make_throttled_progress(upload_progress, query.message, state),
+                    progress=upload_progress,
+                    progress_args=(query.message, state),
                 )
             except Exception:
                 # Original command message is gone or unreachable — send
                 # the file as a plain (non-reply) message.
+                # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                 await client.send_audio(
                     chat_id=query.message.chat.id,
                     audio=file_path,
@@ -684,10 +686,12 @@ async def _execute_download(
                     performer=_performer,  # pyright: ignore[reportArgumentType]
                     title=_track_title,  # pyright: ignore[reportArgumentType]
                     thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
-                    progress=make_throttled_progress(upload_progress, query.message, state),
+                    progress=upload_progress,
+                    progress_args=(query.message, state),
                 )
         else:
             try:
+                # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                 await client.send_video(
                     chat_id=query.message.chat.id,
                     video=file_path,
@@ -701,11 +705,13 @@ async def _execute_download(
                     supports_streaming=True,
                     thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
                     reply_to_message_id=_cmd_msg_id,
-                    progress=make_throttled_progress(upload_progress, query.message, state),
+                    progress=upload_progress,
+                    progress_args=(query.message, state),
                 )
             except Exception:
                 # Original command message is gone or unreachable — send
                 # the file as a plain (non-reply) message.
+                # Chunk size is reduced to 128 KB in main.py to prevent upload.SaveBigFilePart throttling.
                 await client.send_video(
                     chat_id=query.message.chat.id,
                     video=file_path,
@@ -716,7 +722,8 @@ async def _execute_download(
                     height=_height if _height is not None else 0,
                     supports_streaming=True,
                     thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
-                    progress=make_throttled_progress(upload_progress, query.message, state),
+                    progress=upload_progress,
+                    progress_args=(query.message, state),
                 )
 
         await safe_edit_status_message(query.message, "✅ **Completed**")
