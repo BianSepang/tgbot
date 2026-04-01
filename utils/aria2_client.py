@@ -229,7 +229,12 @@ async def _json_rpc(
     return data.get("result")
 
 
-async def add_uri(url: str) -> str:
+async def add_uri(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    out: str | None = None,
+) -> str:
     """Adds a download URI and returns the assigned GID.
 
     **Security:** Callers MUST validate ``url`` with
@@ -239,12 +244,28 @@ async def add_uri(url: str) -> str:
 
     Args:
         url: HTTP/HTTPS URL to download.  Must be pre-validated.
+        headers: Optional HTTP request headers forwarded to aria2c, e.g.
+            ``{"Referer": "https://www.youtube.com/"}``.  Each entry is
+            serialised as ``"Key: Value"`` per the aria2c RPC spec.
+        out: Optional output filename override (basename only, no path
+            separators).  When set, aria2c saves the file under this name
+            inside the configured download directory.
 
     Returns:
         The GID string assigned by aria2c.
     """
+    options: dict[str, object] = {}
+    if headers:
+        options["header"] = [f"{k}: {v}" for k, v in headers.items()]
+    if out:
+        options["out"] = out
+
+    params: list[object] = [[url]]
+    if options:
+        params.append(options)
+
     try:
-        result = await _json_rpc("aria2.addUri", [[url]])
+        result = await _json_rpc("aria2.addUri", params)
         return str(result)
     except asyncio.TimeoutError as exc:
         raise TimeoutError("aria2c RPC timed out while adding URI") from exc

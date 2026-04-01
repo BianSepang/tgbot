@@ -22,6 +22,7 @@ from pyrogram.types import (
 from yt_dlp.utils import DownloadError
 
 from core.handler import command, on_callback_query
+from utils import aria2_client as _aria2
 from utils.download_upload import (
     DownloadStatusState,
     UploadProgressState,
@@ -35,11 +36,14 @@ from utils.ytdl_session import get_ytdl_state, get_ytsearch_state
 from utils.ytdl_utils import (
     DownloadProgress,
     DownloadResult,
+    ExtractResult,
     download_video,
+    extract_for_aria2,
     fetch_formats,
     fetch_search_results,
     normalize_acodec,
     normalize_vcodec,
+    postprocess_aria2_download,
     validate_format_id,
     validate_url,
 )
@@ -544,6 +548,220 @@ async def _monitor_download_progress(
     return cast(DownloadResult, await download_future)
 
 
+async def _monitor_aria2_downloads(
+    gids: list[str],
+    status_state: DownloadStatusState,
+    message: Message,
+    format_id: str,
+    short_id: str,
+) -> None:
+    """Polls the aria2c RPC daemon for a set of GIDs and updates the Telegram UI.
+
+    Runs until every GID reaches a terminal state (``"complete"``).  Raises
+    :class:`RuntimeError` if any GID transitions to ``"error"`` or
+    ``"removed"``.  Progress from all GIDs is aggregated so that multi-stream
+    downloads (video + audio) show a single combined percentage.
+
+    Args:
+        gids: aria2c download GIDs to monitor — one per stream.
+        status_state: Mutable :class:`DownloadStatusState` dict passed to
+            :func:`build_download_status_text` for rendering the progress bar.
+        message: Telegram message to update with download progress.
+        format_id: Format selector string used in the status display.
+        short_id: Session identifier for log context.
+
+    Returns:
+        None
+
+    Raises:
+        RuntimeError: When any aria2c download reports an error or is removed
+            externally before completion.
+    """
+    last_ui_update = 0.0
+    last_terminal_update = 0.0
+    await safe_edit_status_message(
+        message,
+        build_download_status_text(format_id, status_state),
+    )
+
+    while True:
+        total_bytes = 0.0
+        completed_bytes = 0.0
+        total_speed = 0.0
+        all_done = True
+
+        for gid in gids:
+            try:
+                st = await _aria2.tell_status(gid)
+            except Exception:
+                all_done = False
+                continue
+
+            aria2_status = str(st.get("status", ""))
+            if aria2_status == "error":
+                err_msg = (
+                    str(st.get("errorMessage", ""))
+                    or f"error code {st.get('errorCode', '?')}"
+                )
+                raise RuntimeError(f"aria2c download error: {err_msg}")
+            if aria2_status == "removed":
+                raise RuntimeError("aria2c download was removed externally")
+
+            if aria2_status != "complete":
+                all_done = False
+
+            total_bytes += int(st.get("totalLength", 0))
+            completed_bytes += int(st.get("completedLength", 0))
+            total_speed += int(st.get("downloadSpeed", 0))
+
+        status_state["downloaded_bytes"] = completed_bytes
+        status_state["total_bytes"] = total_bytes
+        status_state["speed"] = total_speed
+        if total_speed > 0 and total_bytes > completed_bytes:
+            status_state["eta"] = (total_bytes - completed_bytes) / total_speed
+        else:
+            status_state["eta"] = 0.0
+
+        now = time.time()
+        if now - last_ui_update >= STATUS_UPDATE_INTERVAL_SECONDS:
+            await safe_edit_status_message(
+                message,
+                build_download_status_text(format_id, status_state),
+            )
+            last_ui_update = now
+
+        if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
+            pct = (completed_bytes * 100.0 / total_bytes) if total_bytes > 0 else 0.0
+            logger.info(
+                "[%s] aria2c progress=%.1f%% speed=%.2f MB/s",
+                short_id,
+                pct,
+                total_speed / (1024 * 1024),
+            )
+            last_terminal_update = now
+
+        if all_done:
+            status_state["downloaded_bytes"] = total_bytes
+            status_state["total_bytes"] = total_bytes
+            status_state["speed"] = 0.0
+            status_state["eta"] = 0.0
+            await safe_edit_status_message(
+                message,
+                build_download_status_text(format_id, status_state),
+            )
+            return
+
+        await asyncio.sleep(2.0)
+
+
+async def _download_via_aria2c(
+    url: str,
+    format_id: str,
+    is_audio: bool,
+    convert_to_mp3: bool,
+    convert_to_mp4: bool,
+    status_state: DownloadStatusState,
+    message: Message,
+    short_id: str,
+) -> DownloadResult:
+    """Extracts stream URLs, downloads via aria2c RPC, and runs postprocessing.
+
+    Orchestrates the three-phase aria2c download workflow:
+
+    1. yt-dlp ``extract_info(download=False)`` resolves direct stream URLs.
+    2. Each stream is submitted to the running aria2c RPC daemon via
+       :func:`utils.aria2_client.add_uri`.
+    3. :func:`_monitor_aria2_downloads` polls for progress, updating the
+       Telegram status message at :data:`STATUS_UPDATE_INTERVAL_SECONDS`.
+    4. :func:`postprocess_aria2_download` merges / transcodes the downloaded
+       files with ffmpeg and returns a :class:`DownloadResult`.
+
+    On any failure, all in-flight aria2c GIDs are cancelled and all partial
+    download files are removed before the exception propagates.
+
+    Args:
+        url: Source media URL (already validated by the caller).
+        format_id: yt-dlp format selector string.
+        is_audio: ``True`` when the result should be an audio upload.
+        convert_to_mp3: ``True`` to transcode the audio stream to MP3.
+        convert_to_mp4: ``True`` to remux the video output to an MP4 container.
+        status_state: Mutable state dict used for progress display.
+        message: Telegram message to update with progress.
+        short_id: Session identifier for log context.
+
+    Returns:
+        Completed :class:`DownloadResult` ready for Telegram upload.
+
+    Raises:
+        ValueError: When yt-dlp cannot resolve stream URLs for the request.
+        RuntimeError: When an aria2c download reports a terminal error.
+        OSError: When postprocessing (ffmpeg) fails to produce an output file.
+    """
+    from pathlib import Path
+
+    extract_result: ExtractResult = await extract_for_aria2(
+        url,
+        format_id,
+        is_audio,
+        convert_to_mp3,
+        convert_to_mp4,
+    )
+    streams = extract_result["streams"]
+
+    gids: list[str] = []
+    for stream in streams:
+        gid = await _aria2.add_uri(
+            stream["url"],
+            headers=stream["headers"] or None,
+            out=stream["filename"],
+        )
+        gids.append(gid)
+        logger.info(
+            "[%s] aria2c queued gid=%s filename=%s",
+            short_id,
+            gid,
+            stream["filename"],
+        )
+
+    downloads_dir = Path("downloads").resolve()
+    stream_paths = [str(downloads_dir / s["filename"]) for s in streams]
+
+    try:
+        await _monitor_aria2_downloads(
+            gids,
+            status_state,
+            message,
+            format_id,
+            short_id,
+        )
+    except Exception:
+        for gid in gids:
+            try:
+                await _aria2.remove_download(gid)
+            except Exception:
+                pass
+        for path in stream_paths:
+            try:
+                await aiofiles.os.remove(path)
+            except OSError:
+                pass
+        raise
+
+    await safe_edit_status_message(
+        message,
+        f"⚙️ **Processing media...**\n**Format:** `{format_id}`",
+    )
+    logger.info("[%s] phase=postprocessing", short_id)
+
+    return await postprocess_aria2_download(
+        extract_result=extract_result,
+        downloaded_paths=stream_paths,
+        is_audio=is_audio,
+        convert_to_mp3=convert_to_mp3,
+        convert_to_mp4=convert_to_mp4,
+    )
+
+
 async def _execute_download(
     client: Client,
     query: CallbackQuery,
@@ -586,7 +804,6 @@ async def _execute_download(
 
     file_path: str | None = None
     thumbnail_path: str | None = None
-    progress_queue: asyncio.Queue[DownloadProgress] = asyncio.Queue()
     status_state: DownloadStatusState = {
         "status": "downloading",
         "downloaded_bytes": 0.0,
@@ -596,37 +813,52 @@ async def _execute_download(
         "eta": 0.0,
     }
 
-    loop = asyncio.get_running_loop()
-
-    def _enqueue_progress(progress: DownloadProgress) -> None:
-        loop.call_soon_threadsafe(progress_queue.put_nowait, progress)
-
     try:
-        download_future = asyncio.create_task(
-            download_video(
-                url=url,
-                format_id=format_id,
-                is_audio=is_audio,
-                progress_hook=_enqueue_progress,
-                convert_to_mp3=convert_to_mp3,
-                convert_to_mp4=convert_to_mp4,
-            ),
-        )
+        if _aria2.is_available():
+            # aria2c RPC path — granular progress via tell_status polling.
+            dl_info = await _download_via_aria2c(
+                url,
+                format_id,
+                is_audio,
+                convert_to_mp3,
+                convert_to_mp4,
+                status_state,
+                query.message,
+                short_id,
+            )
+        else:
+            # yt-dlp built-in downloader fallback — progress via hooks queue.
+            progress_queue: asyncio.Queue[DownloadProgress] = asyncio.Queue()
+            loop = asyncio.get_running_loop()
 
-        dl_info = await _monitor_download_progress(
-            download_future,
-            progress_queue,
-            status_state,
-            query.message,
-            format_id,
-            short_id,
-        )
+            def _enqueue_progress(progress: DownloadProgress) -> None:
+                loop.call_soon_threadsafe(progress_queue.put_nowait, progress)
 
-        await safe_edit_status_message(
-            query.message,
-            f"⚙️ **Processing media...**\n**Format:** `{format_id}`",
-        )
-        logger.info("[%s] phase=processing", short_id)
+            download_future = asyncio.create_task(
+                download_video(
+                    url=url,
+                    format_id=format_id,
+                    is_audio=is_audio,
+                    progress_hook=_enqueue_progress,
+                    convert_to_mp3=convert_to_mp3,
+                    convert_to_mp4=convert_to_mp4,
+                ),
+            )
+
+            dl_info = await _monitor_download_progress(
+                download_future,
+                progress_queue,
+                status_state,
+                query.message,
+                format_id,
+                short_id,
+            )
+
+            await safe_edit_status_message(
+                query.message,
+                f"⚙️ **Processing media...**\n**Format:** `{format_id}`",
+            )
+            logger.info("[%s] phase=processing", short_id)
 
         file_path = dl_info["file_path"]
         thumbnail_path = dl_info.get("thumbnail_path")

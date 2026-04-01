@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import urllib.parse
+import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable, TypedDict, cast
@@ -32,6 +33,7 @@ def _cookies_opts() -> dict[str, str]:
     if YTDL_COOKIES_FILE is not None:
         return {"cookiefile": YTDL_COOKIES_FILE}
     return {}
+
 
 # Common file-extension lists used when the predicted file path doesn't exist.
 _AUDIO_EXTENSIONS: list[str] = [".m4a", ".ogg", ".opus", ".webm", ".mp4"]
@@ -344,6 +346,485 @@ async def fetch_formats(url: str) -> Mapping[str, object]:
     return await asyncio.to_thread(_extract)
 
 
+# ---------------------------------------------------------------------------
+# aria2c RPC download path — types and helpers
+# ---------------------------------------------------------------------------
+
+
+class StreamTask(TypedDict):
+    """Describes a single media stream to download via the aria2c RPC daemon."""
+
+    url: str
+    filename: str
+    headers: dict[str, str]
+    format_id: str
+    ext: str
+    is_video_stream: bool
+
+
+class ExtractResult(TypedDict):
+    """Result produced by :func:`extract_for_aria2`."""
+
+    streams: list[StreamTask]
+    info: dict[str, object]
+    merge_required: bool
+    final_ext: str
+    video_id: str
+
+
+async def extract_for_aria2(
+    url: str,
+    format_id: str,
+    is_audio: bool,
+    convert_to_mp3: bool = False,
+    convert_to_mp4: bool = False,
+) -> ExtractResult:
+    """Resolves direct stream URLs for a media URL without downloading.
+
+    Uses yt-dlp's ``extract_info(download=False)`` to resolve format URLs,
+    returning one or two :class:`StreamTask` entries suitable for submission
+    to the aria2c RPC daemon.  Applies the same format-selector logic as
+    :func:`download_video` for consistency.
+
+    Args:
+        url: Source media URL.
+        format_id: yt-dlp format selector string.
+        is_audio: ``True`` when the workflow produces an audio file.
+        convert_to_mp3: ``True`` to produce an MP3 after downloading the
+            audio stream.  Ignored when ``is_audio`` is ``False``.
+        convert_to_mp4: ``True`` to remux the final output to MP4.  Ignored
+            when ``is_audio`` is ``True``.
+
+    Returns:
+        :class:`ExtractResult` describing the streams and media metadata.
+
+    Raises:
+        ValueError: When yt-dlp returns an unexpected metadata type or no
+            download URL can be resolved from the info dict.
+    """
+    options: YdlOptions = {
+        "quiet": True,
+        "no_warnings": True,
+        "restrictfilenames": True,
+    }
+    options.update(cast(YdlOptions, _cookies_opts()))
+
+    if is_audio:
+        options["format"] = format_id if format_id else "bestaudio/best"
+    elif convert_to_mp4 and "+" in format_id:
+        video_part = format_id.split("+")[0]
+        options["format"] = (
+            f"{video_part}+bestaudio[ext=m4a]"
+            f"/{video_part}+bestaudio[acodec^=mp4a]"
+            f"/{format_id}"
+        )
+    else:
+        options["format"] = format_id
+
+    def _extract() -> dict[str, object]:
+        with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
+            info = ydl.extract_info(url, download=False)
+        if isinstance(info, dict):
+            return dict(info)
+        raise ValueError("yt-dlp returned an unexpected metadata type")
+
+    info = await asyncio.to_thread(_extract)
+    video_id = str(info.get("id", "unknown"))
+
+    requested_formats = info.get("requested_formats")
+    streams: list[StreamTask] = []
+    merge_required = False
+
+    if isinstance(requested_formats, list) and len(requested_formats) > 1:
+        merge_required = True
+        for i, fmt in enumerate(requested_formats):
+            if not isinstance(fmt, dict):
+                continue
+            fmt_url = fmt.get("url")
+            if not isinstance(fmt_url, str) or not fmt_url:
+                raise ValueError(f"No download URL in requested_formats[{i}]")
+            fmt_ext = str(fmt.get("ext", "bin"))
+            raw_vcodec = fmt.get("vcodec")
+            is_video = isinstance(raw_vcodec, str) and raw_vcodec != "none"
+            stream_type = "video" if is_video else "audio"
+            fmt_id = str(fmt.get("format_id", f"stream{i}"))
+            http_headers = fmt.get("http_headers")
+            headers: dict[str, str] = (
+                {str(k): str(v) for k, v in http_headers.items()}
+                if isinstance(http_headers, dict)
+                else {}
+            )
+            filename = f"{video_id}_{stream_type}.{fmt_ext}"
+            streams.append(
+                StreamTask(
+                    url=fmt_url,
+                    filename=filename,
+                    headers=headers,
+                    format_id=fmt_id,
+                    ext=fmt_ext,
+                    is_video_stream=is_video,
+                )
+            )
+    else:
+        single_fmt: dict[str, object]
+        if isinstance(requested_formats, list) and len(requested_formats) == 1:
+            rf = requested_formats[0]
+            single_fmt = dict(rf) if isinstance(rf, dict) else info
+        else:
+            single_fmt = info
+
+        fmt_url = single_fmt.get("url")
+        if not isinstance(fmt_url, str) or not fmt_url:
+            raise ValueError("No download URL resolved by yt-dlp")
+        fmt_ext = str(single_fmt.get("ext", "bin"))
+        http_headers = single_fmt.get("http_headers")
+        single_headers: dict[str, str] = (
+            {str(k): str(v) for k, v in http_headers.items()}
+            if isinstance(http_headers, dict)
+            else {}
+        )
+        fmt_id = str(single_fmt.get("format_id", format_id))
+        raw_vcodec = single_fmt.get("vcodec")
+        is_video = isinstance(raw_vcodec, str) and raw_vcodec != "none"
+        filename = f"{video_id}.{fmt_ext}"
+        streams.append(
+            StreamTask(
+                url=fmt_url,
+                filename=filename,
+                headers=single_headers,
+                format_id=fmt_id,
+                ext=fmt_ext,
+                is_video_stream=is_video,
+            )
+        )
+
+    if is_audio and convert_to_mp3:
+        final_ext = "mp3"
+    elif is_audio:
+        final_ext = streams[0]["ext"] if streams else "m4a"
+    elif convert_to_mp4:
+        final_ext = "mp4"
+    elif merge_required:
+        has_mp4_video = any(s["ext"] == "mp4" for s in streams if s["is_video_stream"])
+        final_ext = "mp4" if has_mp4_video else "mkv"
+    else:
+        final_ext = streams[0]["ext"] if streams else "bin"
+
+    return ExtractResult(
+        streams=streams,
+        info=info,
+        merge_required=merge_required,
+        final_ext=final_ext,
+        video_id=video_id,
+    )
+
+
+async def _run_ffmpeg(args: list[str]) -> bool:
+    """Runs ffmpeg with the given arguments.
+
+    Args:
+        args: ffmpeg arguments (excluding the binary name).
+
+    Returns:
+        ``True`` when ffmpeg exits with code 0, ``False`` otherwise or when
+        the binary is not found.
+    """
+    ffmpeg_bin = await asyncio.to_thread(shutil.which, "ffmpeg")
+    if not ffmpeg_bin:
+        logger.warning("ffmpeg not found; skipping postprocessing step")
+        return False
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_bin,
+            *args,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=600)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return False
+    except OSError:
+        return False
+    return proc.returncode == 0
+
+
+async def _merge_streams(
+    video_path: str,
+    audio_path: str,
+    output_path: str,
+) -> bool:
+    """Merges a video stream and an audio stream into a single container.
+
+    Args:
+        video_path: Absolute path to the downloaded video stream file.
+        audio_path: Absolute path to the downloaded audio stream file.
+        output_path: Destination path for the merged output file.
+
+    Returns:
+        ``True`` on success, ``False`` on failure.
+    """
+    return await _run_ffmpeg(
+        [
+            "-y",
+            "-i",
+            video_path,
+            "-i",
+            audio_path,
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            output_path,
+        ]
+    )
+
+
+async def _transcode_to_mp3(input_path: str, output_path: str) -> bool:
+    """Transcodes the audio content of a media file to MP3 via ffmpeg.
+
+    Args:
+        input_path: Path to the source media file.
+        output_path: Destination path for the generated MP3 file.
+
+    Returns:
+        ``True`` on success, ``False`` on failure.
+    """
+    return await _run_ffmpeg(
+        [
+            "-y",
+            "-i",
+            input_path,
+            "-acodec",
+            "libmp3lame",
+            "-ar",
+            "44100",
+            "-ab",
+            "192k",
+            output_path,
+        ]
+    )
+
+
+async def _remux_to_mp4(input_path: str, output_path: str) -> bool:
+    """Remuxes a media file to an MP4 container via ffmpeg without re-encoding.
+
+    Args:
+        input_path: Path to the source media file.
+        output_path: Destination path for the MP4 output file.
+
+    Returns:
+        ``True`` on success, ``False`` on failure.
+    """
+    return await _run_ffmpeg(
+        [
+            "-y",
+            "-i",
+            input_path,
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            output_path,
+        ]
+    )
+
+
+async def _download_thumbnail_for_info(
+    info: dict[str, object],
+    media_base_path: str,
+) -> None:
+    """Downloads the thumbnail URL from a yt-dlp info dict to disk.
+
+    Saves the image as ``{media_base_path}.jpg`` so that
+    :func:`_process_thumbnail` can locate and process it.  Skips silently
+    when no thumbnail URL is present or when the URL fails validation.
+
+    Args:
+        info: yt-dlp info dict that may contain a ``"thumbnail"`` key.
+        media_base_path: Filesystem path of the media file without its
+            extension (used to derive the thumbnail output path).
+
+    Returns:
+        None
+    """
+    thumb_url = info.get("thumbnail")
+    if not isinstance(thumb_url, str) or not thumb_url:
+        return
+    if not validate_url(thumb_url):
+        return
+
+    thumb_dest = media_base_path + ".jpg"
+
+    def _fetch() -> None:
+        req = urllib.request.Request(  # noqa: S310
+            thumb_url,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
+                data: bytes = resp.read()
+            with open(thumb_dest, "wb") as fh:
+                fh.write(data)
+        except (OSError, ValueError):
+            pass
+
+    await asyncio.to_thread(_fetch)
+
+
+async def postprocess_aria2_download(
+    extract_result: ExtractResult,
+    downloaded_paths: list[str],
+    is_audio: bool,
+    convert_to_mp3: bool = False,
+    convert_to_mp4: bool = False,
+) -> DownloadResult:
+    """Runs ffmpeg postprocessing on aria2c-downloaded files and returns metadata.
+
+    Called after all streams have been confirmed complete by the aria2c RPC
+    daemon.  Merges video+audio streams when required, applies any requested
+    transcoding, processes the thumbnail, and returns a fully populated
+    :class:`DownloadResult` ready for Telegram upload.
+
+    Args:
+        extract_result: Output of :func:`extract_for_aria2` describing the
+            expected streams and resolved yt-dlp info.
+        downloaded_paths: Absolute file paths for each downloaded stream,
+            ordered parallel to ``extract_result["streams"]``.
+        is_audio: ``True`` when the result should be an audio file.
+        convert_to_mp3: When ``True`` and ``is_audio`` is also ``True``,
+            transcodes the audio stream to MP3 via ffmpeg.
+        convert_to_mp4: When ``True`` and ``is_audio`` is ``False``, remuxes
+            the merged or single output stream to an MP4 container.
+
+    Returns:
+        :class:`DownloadResult` with the final file path and media metadata.
+
+    Raises:
+        OSError: When a required postprocessing step fails and no usable
+            output file can be produced, or when the resolved path escapes
+            the downloads directory.
+    """
+    info = extract_result["info"]
+    video_id = extract_result["video_id"]
+    merge_required = extract_result["merge_required"]
+    final_ext = extract_result["final_ext"]
+    streams = extract_result["streams"]
+
+    final_path = str(_DOWNLOADS_DIR / f"{video_id}.{final_ext}")
+
+    video_path: str | None = None
+    audio_path: str | None = None
+    for path, stream in zip(downloaded_paths, streams, strict=False):
+        if stream["is_video_stream"]:
+            video_path = path
+        else:
+            audio_path = path
+
+    if merge_required and video_path and audio_path:
+        ok = await _merge_streams(video_path, audio_path, final_path)
+        if not ok:
+            raise OSError("ffmpeg stream merge failed; cannot produce output file")
+        for path in downloaded_paths:
+            try:
+                await aiofiles.os.remove(path)
+            except OSError:
+                pass
+
+    elif is_audio and convert_to_mp3:
+        source = downloaded_paths[0] if downloaded_paths else None
+        if source is None:
+            raise OSError("No downloaded audio file found for MP3 transcoding")
+        ok = await _transcode_to_mp3(source, final_path)
+        if not ok:
+            logger.warning("MP3 transcode failed; using native audio file as-is")
+            final_path = source
+        elif source != final_path:
+            try:
+                await aiofiles.os.remove(source)
+            except OSError:
+                pass
+
+    elif not is_audio and convert_to_mp4 and not merge_required:
+        source = downloaded_paths[0] if downloaded_paths else None
+        if source is None:
+            raise OSError("No downloaded video file found for MP4 remux")
+        ok = await _remux_to_mp4(source, final_path)
+        if not ok:
+            logger.warning("MP4 remux failed; using native container as-is")
+            final_path = source
+        elif source != final_path:
+            try:
+                await aiofiles.os.remove(source)
+            except OSError:
+                pass
+
+    else:
+        source = downloaded_paths[0] if downloaded_paths else None
+        if source is None:
+            raise OSError("No downloaded file found")
+        final_path = source
+
+    resolved = Path(final_path).resolve()
+    if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
+        raise OSError(f"Resolved file path escapes downloads directory: {resolved}")
+
+    base_path = os.path.splitext(str(resolved))[0]
+    await _download_thumbnail_for_info(info, base_path)
+    thumbnail_path = await _process_thumbnail(str(resolved))
+
+    title = str(info.get("title", "Unknown Media"))
+    ext = os.path.splitext(str(resolved))[1].lstrip(".")
+
+    raw_duration = info.get("duration")
+    duration: int | None = (
+        int(raw_duration) if isinstance(raw_duration, (int, float)) else None
+    )
+    raw_width = info.get("width")
+    width: int | None = raw_width if isinstance(raw_width, int) else None
+    raw_height = info.get("height")
+    height: int | None = raw_height if isinstance(raw_height, int) else None
+
+    if duration is None or width is None or height is None:
+        probe = await _ffprobe_metadata(str(resolved))
+        if duration is None:
+            duration = probe["duration"]
+        if width is None:
+            width = probe["width"]
+        if height is None:
+            height = probe["height"]
+
+    raw_artist = info.get("artist")
+    raw_uploader = info.get("uploader")
+    raw_channel = info.get("channel")
+    performer: str | None = (
+        str(raw_artist)
+        if isinstance(raw_artist, str)
+        else str(raw_uploader)
+        if isinstance(raw_uploader, str)
+        else str(raw_channel)
+        if isinstance(raw_channel, str)
+        else None
+    )
+
+    raw_track = info.get("track")
+    track_title: str | None = str(raw_track) if isinstance(raw_track, str) else title
+
+    return DownloadResult(
+        file_path=str(resolved),
+        title=title,
+        ext=ext,
+        duration=duration,
+        width=width,
+        height=height,
+        performer=performer,
+        track_title=track_title,
+        thumbnail_path=thumbnail_path,
+    )
+
+
 async def download_video(
     url: str,
     format_id: str,
@@ -380,10 +861,6 @@ async def download_video(
         "writethumbnail": True,
     }
     options.update(cast(YdlOptions, _cookies_opts()))
-
-    # Use aria2c as external downloader when available for faster downloads.
-    if await asyncio.to_thread(shutil.which, "aria2c"):
-        options["external_downloader"] = "aria2c"
 
     if is_audio:
         options["format"] = format_id if format_id else "bestaudio/best"
