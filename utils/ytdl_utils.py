@@ -416,7 +416,8 @@ async def extract_for_aria2(
         options["format"] = (
             f"{video_part}+bestaudio[ext=m4a]"
             f"/{video_part}+bestaudio[acodec^=mp4a]"
-            f"/{format_id}"
+            f"/{video_part}+bestaudio"
+            f"/{video_part}"
         )
     else:
         options["format"] = format_id
@@ -882,7 +883,8 @@ async def download_video(
             options["format"] = (
                 f"{video_part}+bestaudio[ext=m4a]"
                 f"/{video_part}+bestaudio[acodec^=mp4a]"
-                f"/{format_id}"
+                f"/{video_part}+bestaudio"
+                f"/{video_part}"
             )
         options["merge_output_format"] = "mp4"
         options["postprocessors"] = [

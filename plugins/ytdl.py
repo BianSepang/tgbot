@@ -301,7 +301,7 @@ def _build_video_format_buttons(
         if isinstance(vbr_val, (int, float)) and vbr_val > 0:
             label += f" • {float(vbr_val):.1f} Mbps"
 
-        fid = f"{format_id_val}+bestaudio"
+        fid = f"{format_id_val}+bestaudio/{format_id_val}"
         buttons.append(
             [
                 InlineKeyboardButton(
