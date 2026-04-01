@@ -752,15 +752,19 @@ async def postprocess_aria2_download(
         source = downloaded_paths[0] if downloaded_paths else None
         if source is None:
             raise OSError("No downloaded video file found for MP4 remux")
-        ok = await _remux_to_mp4(source, final_path)
-        if not ok:
-            logger.warning("MP4 remux failed; using native container as-is")
-            final_path = source
-        elif source != final_path:
-            try:
-                await aiofiles.os.remove(source)
-            except OSError:
-                pass
+        if source == final_path:
+            # Source is already in the target container — no remux needed.
+            pass
+        else:
+            ok = await _remux_to_mp4(source, final_path)
+            if not ok:
+                logger.warning("MP4 remux failed; using native container as-is")
+                final_path = source
+            elif source != final_path:
+                try:
+                    await aiofiles.os.remove(source)
+                except OSError:
+                    pass
 
     else:
         source = downloaded_paths[0] if downloaded_paths else None
