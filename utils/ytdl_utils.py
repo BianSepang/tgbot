@@ -318,6 +318,21 @@ class DownloadProgress(TypedDict, total=False):
     filename: str
 
 
+# Protocols that require yt-dlp's built-in segment downloader and cannot be
+# handled by aria2c (which only fetches a single URL).
+_ARIA2C_UNSUPPORTED_PROTOCOLS: frozenset[str] = frozenset(
+    {"m3u8", "m3u8_native", "http_dash_segments", "ism", "f4m"},
+)
+
+
+class _AdaptiveStreamError(ValueError):
+    """Raised when a stream uses an adaptive protocol aria2c cannot handle.
+
+    Callers catching this error should fall back to yt-dlp's built-in
+    downloader which handles HLS and DASH segment concatenation natively.
+    """
+
+
 async def fetch_formats(url: str) -> Mapping[str, object]:
     """Extracts available stream formats for a given media URL.
 
@@ -444,6 +459,11 @@ async def extract_for_aria2(
             fmt_url = fmt.get("url")
             if not isinstance(fmt_url, str) or not fmt_url:
                 raise ValueError(f"No download URL in requested_formats[{i}]")
+            proto = str(fmt.get("protocol", ""))
+            if proto in _ARIA2C_UNSUPPORTED_PROTOCOLS:
+                raise _AdaptiveStreamError(
+                    f"Stream {i} uses adaptive protocol '{proto}' unsupported by aria2c"
+                )
             fmt_ext = str(fmt.get("ext", "bin"))
             raw_vcodec = fmt.get("vcodec")
             is_video = isinstance(raw_vcodec, str) and raw_vcodec != "none"
@@ -477,6 +497,11 @@ async def extract_for_aria2(
         fmt_url = single_fmt.get("url")
         if not isinstance(fmt_url, str) or not fmt_url:
             raise ValueError("No download URL resolved by yt-dlp")
+        proto = str(single_fmt.get("protocol", ""))
+        if proto in _ARIA2C_UNSUPPORTED_PROTOCOLS:
+            raise _AdaptiveStreamError(
+                f"Stream uses adaptive protocol '{proto}' unsupported by aria2c"
+            )
         fmt_ext = str(single_fmt.get("ext", "bin"))
         http_headers = single_fmt.get("http_headers")
         single_headers: dict[str, str] = (

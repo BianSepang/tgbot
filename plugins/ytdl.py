@@ -34,6 +34,7 @@ from utils.download_upload import (
 )
 from utils.ytdl_session import get_ytdl_state, get_ytsearch_state
 from utils.ytdl_utils import (
+    _AdaptiveStreamError,
     DownloadProgress,
     DownloadResult,
     ExtractResult,
@@ -301,7 +302,9 @@ def _build_video_format_buttons(
         if isinstance(vbr_val, (int, float)) and vbr_val > 0:
             label += f" • {float(vbr_val):.1f} Mbps"
 
-        fid = f"{format_id_val}+bestaudio/{format_id_val}"
+        fid = format_id_val
+        if len(label) > 64:
+            label = label[:61] + "\u2026"
         buttons.append(
             [
                 InlineKeyboardButton(
@@ -384,6 +387,8 @@ def _build_audio_format_buttons(
             label += f" • {int(asr_val / 1000)} kHz"
         if isinstance(ext_val, str) and ext_val:
             label += f" • .{ext_val}"
+        if len(label) > 64:
+            label = label[:61] + "…"
 
         buttons.append(
             [
@@ -804,6 +809,7 @@ async def _execute_download(
 
     file_path: str | None = None
     thumbnail_path: str | None = None
+    dl_info: DownloadResult | None = None
     status_state: DownloadStatusState = {
         "status": "downloading",
         "downloaded_bytes": 0.0,
@@ -814,20 +820,30 @@ async def _execute_download(
     }
 
     try:
-        if _aria2.is_available():
-            # aria2c RPC path — granular progress via tell_status polling.
-            dl_info = await _download_via_aria2c(
-                url,
-                format_id,
-                is_audio,
-                convert_to_mp3,
-                convert_to_mp4,
-                status_state,
-                query.message,
-                short_id,
-            )
-        else:
-            # yt-dlp built-in downloader fallback — progress via hooks queue.
+        _use_ytdlp = not _aria2.is_available()
+        if not _use_ytdlp:
+            try:
+                # aria2c RPC path — granular progress via tell_status polling.
+                dl_info = await _download_via_aria2c(
+                    url,
+                    format_id,
+                    is_audio,
+                    convert_to_mp3,
+                    convert_to_mp4,
+                    status_state,
+                    query.message,
+                    short_id,
+                )
+            except _AdaptiveStreamError:
+                # HLS/DASH stream detected — aria2c cannot concatenate segments.
+                # Fall back silently to yt-dlp's built-in downloader.
+                logger.info(
+                    "[%s] adaptive stream detected; falling back to yt-dlp",
+                    short_id,
+                )
+                _use_ytdlp = True
+        if _use_ytdlp:
+            # yt-dlp built-in downloader — also handles HLS/DASH via segments.
             progress_queue: asyncio.Queue[DownloadProgress] = asyncio.Queue()
             loop = asyncio.get_running_loop()
 
@@ -860,6 +876,7 @@ async def _execute_download(
             )
             logger.info("[%s] phase=processing", short_id)
 
+        assert dl_info is not None, "dl_info must be set by aria2c or yt-dlp path"
         file_path = dl_info["file_path"]
         thumbnail_path = dl_info.get("thumbnail_path")
         if not file_path:
@@ -1019,6 +1036,12 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
 
     if format_id == "best":
         format_id = "bestvideo+bestaudio/best" if not is_audio else "bestaudio/best"
+
+    # For bare video format IDs (no selector operators) reconstruct the
+    # bestaudio fallback chain that was stripped from callback_data to keep it
+    # within Telegram's 64-byte limit.
+    if not is_audio and "+" not in format_id and "/" not in format_id:
+        format_id = f"{format_id}+bestaudio/{format_id}"
 
     # For specific audio format IDs let the user choose the output container
     # before the download begins. Bestaudio fallbacks go straight to MP3.
