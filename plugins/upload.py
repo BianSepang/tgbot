@@ -9,16 +9,15 @@ from pathlib import Path
 
 import aiofiles.os
 from pyrogram import Client
-from pyrogram.types import Message
 
 from core.filters import admin_filter
 from core.handler import command
+from core.message import SafeMessage
 from utils.download_upload import (
     build_progress_bar,
     cleanup_file,
     format_duration,
     format_size,
-    safe_edit_status_message,
 )
 from utils.aria2_client import (
     Aria2Status,
@@ -42,10 +41,10 @@ _GDRIVE_UPLOAD_INTERVAL_SECONDS: float = 5.0
 _URL_POLL_INTERVAL_SECONDS: float = 3.0
 
 # Maps chat_id → {upload_id: (task, status_msg)} for active /upload operations.
-_active_uploads: dict[int, dict[str, tuple[asyncio.Task[None], Message]]] = {}
+_active_uploads: dict[int, dict[str, tuple[asyncio.Task[None], SafeMessage]]] = {}
 
 
-def _media_file_name(message: Message) -> str | None:
+def _media_file_name(message: SafeMessage) -> str | None:
     """Extracts a suitable filename from a media message.
 
     Tries each media type in priority order and falls back to a
@@ -114,7 +113,7 @@ async def cancel_upload(chat_id: int, upload_id: str) -> bool:
     aliases=["gd"],
     extra_filters=admin_filter,
 )
-async def upload_command(client: Client, message: Message) -> None:
+async def upload_command(client: Client, message: SafeMessage) -> None:
     """Dispatches a /upload request to a tracked asyncio Task.
 
     Performs pre-flight configuration and argument checks, generates a short
@@ -164,9 +163,9 @@ async def upload_command(client: Client, message: Message) -> None:
 
 async def _run_upload(
     client: Client,
-    message: Message,
+    message: SafeMessage,
     upload_id: str,
-    status_msg: Message,
+    status_msg: SafeMessage,
     cancel_event: asyncio.Event,
 ) -> None:
     """Performs the full upload pipeline for a single /upload invocation.
@@ -267,7 +266,7 @@ async def _run_upload(
                     f"**Elapsed:** {format_duration(elapsed, style='compact')}",
                     _cancel_footer,
                 ]
-                await safe_edit_status_message(status_msg, "\n".join(lines))
+                await status_msg.edit_text("\n".join(lines))
 
             await status_msg.edit_text(
                 f"⬇️ **Downloading from Telegram...**\n\n{_cancel_footer}"
@@ -365,8 +364,8 @@ async def _run_upload(
                                 f"**Elapsed:** {format_duration(elapsed_url, style='compact')}",
                                 _cancel_footer,
                             ]
-                            await safe_edit_status_message(
-                                status_msg, "\n".join(url_lines)
+                            await status_msg.edit_text(
+                                "\n".join(url_lines)
                             )
 
                         await asyncio.sleep(_URL_POLL_INTERVAL_SECONDS)
@@ -377,14 +376,14 @@ async def _run_upload(
                             str(final_aria2_status.get("errorMessage", ""))
                             or f"error code {final_aria2_status.get('errorCode', '?')}"
                         )
-                        await safe_edit_status_message(
-                            status_msg, f"❌ **Download failed:** `{err_msg}`"
+                        await status_msg.edit_text(
+                            f"❌ **Download failed:** `{err_msg}`"
                         )
                         return
 
                     if aria2_state == "removed":
-                        await safe_edit_status_message(
-                            status_msg, "❌ **Download was cancelled.**"
+                        await status_msg.edit_text(
+                            "❌ **Download was cancelled.**"
                         )
                         return
 
@@ -403,8 +402,7 @@ async def _run_upload(
                                 aria2_file_path = fp2
 
                     if aria2_file_path is None:
-                        await safe_edit_status_message(
-                            status_msg,
+                        await status_msg.edit_text(
                             "❌ **Downloaded file could not be located.**",
                         )
                         return
@@ -442,8 +440,7 @@ async def _run_upload(
                 file_name = requested.name
 
         # ── Upload to Google Drive with progress ────────────────────────────
-        await safe_edit_status_message(
-            status_msg,
+        await status_msg.edit_text(
             f"⬆️ **Uploading to Google Drive...**\n\n{_cancel_footer}",
         )
 
@@ -496,7 +493,7 @@ async def _run_upload(
                 f"**Elapsed:** {format_duration(elapsed, style='compact')}",
                 _cancel_footer,
             ]
-            await safe_edit_status_message(status_msg, "\n".join(lines))
+            await status_msg.edit_text("\n".join(lines))
 
         result: DriveFileResult = await upload_to_drive(
             file_path=file_path,
@@ -514,7 +511,7 @@ async def _run_upload(
             asyncio.create_task(_progress(_final_size, _final_size))
 
         # ── Set public share permission ─────────────────────────────────────
-        await safe_edit_status_message(status_msg, "⬆️ **Upload complete. Finalising...**")
+        await status_msg.edit_text("⬆️ **Upload complete. Finalising...**")
         await set_public_permission(result["id"])
 
         # ── Report success ──────────────────────────────────────────────────
@@ -541,14 +538,13 @@ async def _run_upload(
                 pass
         # Signal the Drive upload thread to abort after its current chunk.
         cancel_event.set()
-        await safe_edit_status_message(status_msg, "🚫 **Upload cancelled.**")
+        await status_msg.edit_text("🚫 **Upload cancelled.**")
         await asyncio.sleep(1)
         await status_msg.delete()
         # Do not re-raise — let the finally block run cleanly.
     except Exception as exc:  # noqa: BLE001
         logger.error("Unexpected upload error: %s", exc, exc_info=True)
-        await safe_edit_status_message(
-            status_msg,
+        await status_msg.edit_text(
             f"❌ **Upload failed:** `{str(exc)[:300]}`",
         )
     finally:

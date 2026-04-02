@@ -12,7 +12,7 @@ from typing import Literal, TypedDict, cast
 
 import aiohttp
 
-from pyrogram.types import Message
+from core.message import SafeMessage
 
 logger = logging.getLogger(__name__)
 
@@ -452,7 +452,7 @@ class DownloadEntry(TypedDict):
 class ChatDownloadState:
     """Manages all active downloads and the consolidated status message for a chat."""
 
-    status_message: Message | None = None
+    status_message: SafeMessage | None = None
     entries: dict[str, DownloadEntry] = field(default_factory=dict)
     tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)

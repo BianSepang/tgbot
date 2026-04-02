@@ -1,6 +1,5 @@
 """Utilities for tracking upload progress in chat."""
 
-import asyncio
 import logging
 import math
 import time
@@ -8,8 +7,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 import aiofiles.os
-from pyrogram.errors import FloodWait, RPCError
-from pyrogram.types import Message
+from core.message import SafeMessage
 
 
 UPLOAD_UPDATE_INTERVAL_SECONDS = 5.0
@@ -50,7 +48,7 @@ def build_progress_bar(
 async def upload_progress(
     current: int,
     total: int,
-    status_msg: Message,
+    status_msg: SafeMessage,
     state: UploadProgressState,
 ) -> None:
     """Updates message text with upload progress, speed, ETA, and elapsed time.
@@ -101,13 +99,7 @@ async def upload_progress(
         ]
         text = "\n".join(lines)
 
-        try:
-            await status_msg.edit_text(text)
-        except FloodWait as e:
-            delay = float(e.value) if isinstance(e.value, (int, float, str)) else 1.0
-            await asyncio.sleep(delay)
-        except RPCError:
-            pass
+        await status_msg.edit_text(text)
 
 
 class DownloadStatusState(TypedDict):
@@ -227,25 +219,6 @@ def build_download_status_text(
         lines.append(f"**ETA:** {int(eta)}s")
 
     return "\n".join(lines)
-
-
-async def safe_edit_status_message(message: Message, text: str) -> None:
-    """Safely edits a Telegram status message, ignoring transient API errors.
-
-    Args:
-        message: Message object to edit.
-        text: New Markdown text.
-
-    Returns:
-        None
-    """
-    try:
-        await message.edit_text(text)
-    except FloodWait as err:
-        delay = float(err.value) if isinstance(err.value, (int, float, str)) else 1.0
-        await asyncio.sleep(delay)
-    except RPCError:
-        pass
 
 
 async def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:

@@ -9,7 +9,7 @@ from enum import Enum, auto
 
 from pyrogram import Client
 from pyrogram.enums import ParseMode
-from pyrogram.errors import RPCError
+from pyrogram.errors import FloodWait, RPCError
 
 from core.config import API_ID, API_HASH, BOT_TOKEN
 from plugins import load_plugins
@@ -144,6 +144,19 @@ async def main() -> _ExitReason:
                     await app.edit_message_text(
                         chat_id, message_id, "Bot restarted successfully."
                     )
+                except FloodWait as _fw:
+                    _v = _fw.value
+                    await asyncio.sleep(
+                        max(1.0, float(_v) if isinstance(_v, (int, float, str)) else 1.0)
+                    )
+                    try:
+                        await app.edit_message_text(
+                            chat_id, message_id, "Bot restarted successfully."
+                        )
+                    except RPCError:
+                        pass
+                except RPCError:
+                    pass
                 except Exception:
                     try:
                         await app.send_message(

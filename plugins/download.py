@@ -9,12 +9,10 @@ import aiofiles.os
 import urllib.parse
 
 from pyrogram import Client
-from pyrogram.types import (
-    Message,
-)
 
-from core.config import ADMIN_IDS
 from core.handler import command
+from core.message import SafeMessage
+from core.config import ADMIN_IDS
 from utils.aria2_client import (
     Aria2Status,
     ChatDownloadState,
@@ -29,7 +27,6 @@ from utils.aria2_client import (
 )
 from utils.download_upload import (
     cleanup_file,
-    safe_edit_status_message,
 )
 from utils.ytdl_utils import validate_url
 
@@ -118,12 +115,14 @@ async def _refresh_status_message(
 
     text = build_status_text(state)
     if state.status_message is not None:
-        await safe_edit_status_message(state.status_message, text)
+        await state.status_message.edit_text(text)
     else:
-        state.status_message = await client.send_message(
-            chat_id,
-            text,
-            reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
+        state.status_message = SafeMessage(
+            await client.send_message(
+                chat_id,
+                text,
+                reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
+            )
         )
     state.last_edit = now
 
@@ -345,7 +344,7 @@ async def _monitor_download(
             await cleanup_file(file_path, logger)
 
         # Remove finished entry and task handle; if last, finalize the status message.
-        final_msg: Message | None = None
+        final_msg: SafeMessage | None = None
         async with state.lock:
             state.entries.pop(gid, None)
             state.tasks.pop(gid, None)
@@ -356,8 +355,7 @@ async def _monitor_download(
             elif state.status_message is not None:
                 final_msg = state.status_message
                 state.status_message = None
-                await safe_edit_status_message(
-                    final_msg,
+                await final_msg.edit_text(
                     "📋 **Downloads** — all downloads finished.",
                 )
 
@@ -379,7 +377,7 @@ async def _monitor_download(
     usage="<url>",
     aliases=["dl"],
 )
-async def download_command(client: Client, message: Message) -> None:
+async def download_command(client: Client, message: SafeMessage) -> None:
     """Starts an aria2c download for the given URL.
 
     Args:
@@ -514,7 +512,7 @@ async def _reap_task(task: asyncio.Task[None]) -> None:
     plugin="download",
     usage="<gid|all>",
 )
-async def cancel_command(client: Client, message: Message) -> None:
+async def cancel_command(client: Client, message: SafeMessage) -> None:
     """Cancels one or all active aria2c downloads.
 
     Accepts a full or partial GID (prefix match against active entries) or
@@ -635,7 +633,7 @@ async def cancel_command(client: Client, message: Message) -> None:
 
 async def _cancel_all(
     client: Client,
-    message: Message,
+    message: SafeMessage,
     chat_id: int,
     state: ChatDownloadState,
     user_id: int,

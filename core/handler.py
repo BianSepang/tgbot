@@ -16,6 +16,7 @@ from pyrogram.handlers import CallbackQueryHandler, MessageHandler
 from pyrogram.types import CallbackQuery, Message
 
 from core.filters import enabled_filter
+from core.message import SafeCallbackQuery, SafeMessage
 from utils.help_registry import register_command
 
 logger = logging.getLogger(__name__)
@@ -26,11 +27,11 @@ class _PendingMessageHandler:
     """Stores a queued message handler pending client registration.
 
     Attributes:
-        func: Async handler coroutine accepting a client and message.
+        func: Async handler coroutine accepting a client and safe message.
         handler_filter: Composed Pyrogram filter for this handler.
     """
 
-    func: Callable[[Client, Message], Awaitable[None]]
+    func: Callable[[Client, SafeMessage], Awaitable[None]]
     handler_filter: Filter
 
 
@@ -39,11 +40,11 @@ class _PendingCallbackHandler:
     """Stores a queued callback query handler pending client registration.
 
     Attributes:
-        func: Async handler coroutine accepting a client and callback query.
+        func: Async handler coroutine accepting a client and safe callback query.
         handler_filter: Composed Pyrogram filter for this handler.
     """
 
-    func: Callable[[Client, CallbackQuery], Awaitable[None]]
+    func: Callable[[Client, SafeCallbackQuery], Awaitable[None]]
     handler_filter: Filter
 
 
@@ -61,8 +62,8 @@ def command(
     aliases: list[str] | None = None,
     extra_filters: Filter | None = None,
 ) -> Callable[
-    [Callable[[Client, Message], Awaitable[None]]],
-    Callable[[Client, Message], Awaitable[None]],
+    [Callable[[Client, SafeMessage], Awaitable[None]]],
+    Callable[[Client, SafeMessage], Awaitable[None]],
 ]:
     """Decorator that registers a command in the help registry and queues its handler.
 
@@ -90,8 +91,8 @@ def command(
     """
 
     def decorator(
-        func: Callable[[Client, Message], Awaitable[None]],
-    ) -> Callable[[Client, Message], Awaitable[None]]:
+        func: Callable[[Client, SafeMessage], Awaitable[None]],
+    ) -> Callable[[Client, SafeMessage], Awaitable[None]]:
         register_command(
             category,
             name,
@@ -121,8 +122,8 @@ def on_callback_query(
     *,
     extra_filters: Filter | None = None,
 ) -> Callable[
-    [Callable[[Client, CallbackQuery], Awaitable[None]]],
-    Callable[[Client, CallbackQuery], Awaitable[None]],
+    [Callable[[Client, SafeCallbackQuery], Awaitable[None]]],
+    Callable[[Client, SafeCallbackQuery], Awaitable[None]],
 ]:
     """Decorator that queues a callback query handler for later client registration.
 
@@ -135,8 +136,8 @@ def on_callback_query(
     """
 
     def decorator(
-        func: Callable[[Client, CallbackQuery], Awaitable[None]],
-    ) -> Callable[[Client, CallbackQuery], Awaitable[None]]:
+        func: Callable[[Client, SafeCallbackQuery], Awaitable[None]],
+    ) -> Callable[[Client, SafeCallbackQuery], Awaitable[None]]:
         composed: Filter = filters.regex(pattern)
         if extra_filters is not None:
             composed = composed & extra_filters
@@ -147,6 +148,43 @@ def on_callback_query(
         return func
 
     return decorator
+
+
+def _make_msg_handler(
+    fn: Callable[[Client, SafeMessage], Awaitable[None]],
+) -> Callable[[Client, Message], Awaitable[None]]:
+    """Wraps a SafeMessage handler into a raw Pyrogram message handler.
+
+    Args:
+        fn: Handler that expects a :class:`SafeMessage`.
+
+    Returns:
+        A coroutine function compatible with :class:`pyrogram.handlers.MessageHandler`.
+    """
+
+    async def _wrapped(client: Client, message: Message) -> None:
+        await fn(client, SafeMessage(message))
+
+    return _wrapped
+
+
+def _make_cq_handler(
+    fn: Callable[[Client, SafeCallbackQuery], Awaitable[None]],
+) -> Callable[[Client, CallbackQuery], Awaitable[None]]:
+    """Wraps a SafeCallbackQuery handler into a raw Pyrogram callback handler.
+
+    Args:
+        fn: Handler that expects a :class:`SafeCallbackQuery`.
+
+    Returns:
+        A coroutine function compatible with
+        :class:`pyrogram.handlers.CallbackQueryHandler`.
+    """
+
+    async def _wrapped(client: Client, query: CallbackQuery) -> None:
+        await fn(client, SafeCallbackQuery(query))
+
+    return _wrapped
 
 
 def register_handlers(client: Client) -> None:
@@ -170,10 +208,14 @@ def register_handlers(client: Client) -> None:
         match entry:
             case _PendingMessageHandler(func=func, handler_filter=handler_filter):
                 client.add_handler(  # pyright: ignore[reportArgumentType]
-                    MessageHandler(func, handler_filter),  # pyright: ignore[reportArgumentType]
+                    MessageHandler(  # pyright: ignore[reportArgumentType]
+                        _make_msg_handler(func), handler_filter
+                    ),
                 )
             case _PendingCallbackHandler(func=func, handler_filter=handler_filter):
                 client.add_handler(  # pyright: ignore[reportArgumentType]
-                    CallbackQueryHandler(func, handler_filter),  # pyright: ignore[reportArgumentType]
+                    CallbackQueryHandler(  # pyright: ignore[reportArgumentType]
+                        _make_cq_handler(func), handler_filter
+                    ),
                 )
     _pending_handlers.clear()

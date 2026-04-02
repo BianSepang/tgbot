@@ -2,14 +2,13 @@
 
 from pyrogram import Client
 from pyrogram.types import (
-    CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardButtonBuy,
     InlineKeyboardMarkup,
-    Message,
 )
 
 from core.handler import command, on_callback_query
+from core.message import SafeCallbackQuery, SafeMessage
 from utils.help_registry import HELP_REGISTRY
 from utils.state_db import is_command_enabled, is_plugin_enabled
 
@@ -29,7 +28,7 @@ def get_categories_keyboard() -> InlineKeyboardMarkup:
 
 
 @command("help", category="General", description="Shows this help menu.", plugin="help")
-async def help_command(client: Client, message: Message) -> None:
+async def help_command(client: Client, message: SafeMessage) -> None:
     """Sends help menu with available command categories.
 
     Args:
@@ -52,7 +51,7 @@ async def help_command(client: Client, message: Message) -> None:
 
 
 @on_callback_query(r"^help_cat_([\w ]+)$")
-async def help_category_callback(client: Client, callback_query: CallbackQuery) -> None:
+async def help_category_callback(client: Client, callback_query: SafeCallbackQuery) -> None:
     """Handles category button presses in the help menu.
 
     Args:
@@ -88,7 +87,7 @@ async def help_category_callback(client: Client, callback_query: CallbackQuery) 
 
 
 @on_callback_query("^help_back$")
-async def help_back_callback(client: Client, callback_query: CallbackQuery) -> None:
+async def help_back_callback(client: Client, callback_query: SafeCallbackQuery) -> None:
     """Returns the user to the top-level help categories menu.
 
     Args:

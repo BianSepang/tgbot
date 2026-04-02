@@ -3,10 +3,10 @@
 import logging
 
 from pyrogram import Client
-from pyrogram.types import CallbackQuery, Message
 
 from core.filters import admin_filter
 from core.handler import command, on_callback_query
+from core.message import SafeCallbackQuery, SafeMessage
 from utils.control_helpers import (
     ambiguous_keyboard,
     apply_disable_command,
@@ -38,7 +38,7 @@ _DISAMBIGUATE_PATTERN = r"^ctrl_(dis|en)_(cmd|plug)_([a-z][a-z0-9_]*)$"
     usage="<command|plugin>",
     extra_filters=admin_filter,
 )
-async def disable_handler(client: Client, message: Message) -> None:
+async def disable_handler(client: Client, message: SafeMessage) -> None:
     """Disables a command or plugin globally.
 
     When the given name matches both a command and a plugin, an inline keyboard
@@ -96,7 +96,7 @@ async def disable_handler(client: Client, message: Message) -> None:
     usage="<command|plugin>",
     extra_filters=admin_filter,
 )
-async def enable_handler(client: Client, message: Message) -> None:
+async def enable_handler(client: Client, message: SafeMessage) -> None:
     """Re-enables a previously disabled command or plugin.
 
     When the given name matches both a command and a plugin, an inline keyboard
@@ -147,7 +147,7 @@ async def enable_handler(client: Client, message: Message) -> None:
 
 
 @on_callback_query(_DISAMBIGUATE_PATTERN, extra_filters=admin_filter)
-async def ctrl_disambiguate_callback(client: Client, query: CallbackQuery) -> None:
+async def ctrl_disambiguate_callback(client: Client, query: SafeCallbackQuery) -> None:
     """Handles disambiguation button presses for /disable and /enable.
 
     Reads the action (dis|en) and scope (cmd|plug) from the callback data,
@@ -205,7 +205,7 @@ async def ctrl_disambiguate_callback(client: Client, query: CallbackQuery) -> No
     plugin="control",
     extra_filters=admin_filter,
 )
-async def plugins_status_command(client: Client, message: Message) -> None:
+async def plugins_status_command(client: Client, message: SafeMessage) -> None:
     """Lists all registered plugins with per-command enabled/disabled status.
 
     Args:

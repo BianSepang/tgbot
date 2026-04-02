@@ -3,13 +3,13 @@
 import time
 
 from pyrogram import Client
-from pyrogram.types import Message
 
 from core.handler import command
+from core.message import SafeMessage
 
 
 @command("start", category="General", description="Greets the user.", plugin="general")
-async def start_command(client: Client, message: Message) -> None:
+async def start_command(client: Client, message: SafeMessage) -> None:
     """Greets the user.
 
     Args:
@@ -31,7 +31,7 @@ async def start_command(client: Client, message: Message) -> None:
     description="Replies with the current bot ping/latency.",
     plugin="general",
 )
-async def ping_command(client: Client, message: Message) -> None:
+async def ping_command(client: Client, message: SafeMessage) -> None:
     """Replies with current bot latency in milliseconds.
 
     Args:

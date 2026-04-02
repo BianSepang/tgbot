@@ -5,10 +5,10 @@ import os
 import signal
 
 from pyrogram import Client
-from pyrogram.types import Message
 
 from core.filters import admin_filter
 from core.handler import command
+from core.message import SafeMessage
 from utils.state_db import save_restart_message
 
 logger = logging.getLogger(__name__)
@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
     plugin="admin",
     extra_filters=admin_filter,
 )
-async def shutdown_command(client: Client, message: Message) -> None:
+async def shutdown_command(client: Client, message: SafeMessage) -> None:
     """Stops the bot process gracefully.
 
     Args:
@@ -44,7 +44,7 @@ async def shutdown_command(client: Client, message: Message) -> None:
     plugin="admin",
     extra_filters=admin_filter,
 )
-async def restart_command(client: Client, message: Message) -> None:
+async def restart_command(client: Client, message: SafeMessage) -> None:
     """Restarts the bot process.
 
     Args:

@@ -13,15 +13,14 @@ import aiofiles.os
 
 from pyrogram import Client
 from pyrogram.types import (
-    CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardButtonBuy,
     InlineKeyboardMarkup,
-    Message,
 )
 from yt_dlp.utils import DownloadError
 
 from core.handler import command, on_callback_query
+from core.message import SafeCallbackQuery, SafeMessage
 from utils import aria2_client as _aria2
 from utils.download_upload import (
     DownloadStatusState,
@@ -29,7 +28,6 @@ from utils.download_upload import (
     build_download_status_text,
     cleanup_file,
     format_duration,
-    safe_edit_status_message,
     upload_progress,
 )
 from utils.ytdl_session import get_ytdl_state, get_ytsearch_state
@@ -58,7 +56,7 @@ os.makedirs("downloads", exist_ok=True)
 
 
 async def _validate_session_owner(
-    query: CallbackQuery,
+    query: SafeCallbackQuery,
     state: Mapping[str, Mapping[str, object]],
     short_id: str,
 ) -> bool:
@@ -98,7 +96,7 @@ async def _validate_session_owner(
     plugin="ytdl",
     usage="<URL or search query>",
 )
-async def ytdl_command(client: Client, message: Message) -> None:
+async def ytdl_command(client: Client, message: SafeMessage) -> None:
     """Handles ytdl command for direct URLs and text search queries.
 
     Args:
@@ -402,7 +400,7 @@ def _build_audio_format_buttons(
 
 
 @on_callback_query(r"^ytdl_type_([a-f0-9]{8})_(audio|video)$")
-async def handle_ytdl_type_selection(client: Client, query: CallbackQuery) -> None:
+async def handle_ytdl_type_selection(client: Client, query: SafeCallbackQuery) -> None:
     """Handles media type selection before format selection.
 
     Args:
@@ -471,7 +469,7 @@ async def _monitor_download_progress(
     download_future: asyncio.Future[DownloadResult],
     progress_queue: asyncio.Queue[DownloadProgress],
     status_state: DownloadStatusState,
-    message: Message,
+    message: SafeMessage,
     format_id: str,
     short_id: str,
 ) -> DownloadResult:
@@ -494,8 +492,7 @@ async def _monitor_download_progress(
     """
     last_ui_update = 0.0
     last_terminal_update = 0.0
-    await safe_edit_status_message(
-        message,
+    await message.edit_text(
         build_download_status_text(format_id, status_state),
     )
     logger.info("[%s] phase=downloading", short_id)
@@ -525,8 +522,7 @@ async def _monitor_download_progress(
 
         now = time.time()
         if drained and now - last_ui_update >= STATUS_UPDATE_INTERVAL_SECONDS:
-            await safe_edit_status_message(
-                message,
+            await message.edit_text(
                 build_download_status_text(format_id, status_state),
             )
             last_ui_update = now
@@ -556,7 +552,7 @@ async def _monitor_download_progress(
 async def _monitor_aria2_downloads(
     gids: list[str],
     status_state: DownloadStatusState,
-    message: Message,
+    message: SafeMessage,
     format_id: str,
     short_id: str,
 ) -> None:
@@ -584,8 +580,7 @@ async def _monitor_aria2_downloads(
     """
     last_ui_update = 0.0
     last_terminal_update = 0.0
-    await safe_edit_status_message(
-        message,
+    await message.edit_text(
         build_download_status_text(format_id, status_state),
     )
 
@@ -629,8 +624,7 @@ async def _monitor_aria2_downloads(
 
         now = time.time()
         if now - last_ui_update >= STATUS_UPDATE_INTERVAL_SECONDS:
-            await safe_edit_status_message(
-                message,
+            await message.edit_text(
                 build_download_status_text(format_id, status_state),
             )
             last_ui_update = now
@@ -650,8 +644,7 @@ async def _monitor_aria2_downloads(
             status_state["total_bytes"] = total_bytes
             status_state["speed"] = 0.0
             status_state["eta"] = 0.0
-            await safe_edit_status_message(
-                message,
+            await message.edit_text(
                 build_download_status_text(format_id, status_state),
             )
             return
@@ -666,7 +659,7 @@ async def _download_via_aria2c(
     convert_to_mp3: bool,
     convert_to_mp4: bool,
     status_state: DownloadStatusState,
-    message: Message,
+    message: SafeMessage,
     short_id: str,
 ) -> DownloadResult:
     """Extracts stream URLs, downloads via aria2c RPC, and runs postprocessing.
@@ -752,8 +745,7 @@ async def _download_via_aria2c(
                 pass
         raise
 
-    await safe_edit_status_message(
-        message,
+    await message.edit_text(
         f"⚙️ **Processing media...**\n**Format:** `{format_id}`",
     )
     logger.info("[%s] phase=postprocessing", short_id)
@@ -769,7 +761,7 @@ async def _download_via_aria2c(
 
 async def _execute_download(
     client: Client,
-    query: CallbackQuery,
+    query: SafeCallbackQuery,
     short_id: str,
     url: str,
     format_id: str,
@@ -801,8 +793,7 @@ async def _execute_download(
     ytdl_state = get_ytdl_state(client)
     _cmd_msg_id: int | None = ytdl_state[short_id].get("command_message_id")
 
-    await safe_edit_status_message(
-        query.message,
+    await query.message.edit_text(
         f"🔎 **Resolving metadata...**\n**Format:** `{format_id}`",
     )
     logger.info("[%s] phase=resolving-metadata", short_id)
@@ -870,8 +861,7 @@ async def _execute_download(
                 short_id,
             )
 
-            await safe_edit_status_message(
-                query.message,
+            await query.message.edit_text(
                 f"⚙️ **Processing media...**\n**Format:** `{format_id}`",
             )
             logger.info("[%s] phase=processing", short_id)
@@ -882,7 +872,7 @@ async def _execute_download(
         if not file_path:
             raise OSError("Download completed without a valid file path")
 
-        await safe_edit_status_message(query.message, "📤 **Uploading...**")
+        await query.message.edit_text("📤 **Uploading...**")
         logger.info("[%s] phase=uploading path=%s", short_id, file_path)
 
         _now = time.time()
@@ -971,15 +961,15 @@ async def _execute_download(
                     progress_args=(query.message, state),
                 )
 
-        await safe_edit_status_message(query.message, "✅ **Completed**")
+        await query.message.edit_text("✅ **Completed**")
         logger.info("[%s] phase=completed", short_id)
         await asyncio.sleep(2.0)
         await query.message.delete()
 
     except (DownloadError, OSError, RuntimeError, ValueError) as err:
         logger.error("ytdl error: %s", err, exc_info=True)
-        await safe_edit_status_message(
-            query.message, f"❌ **An error occurred:**\n`{err}`"
+        await query.message.edit_text(
+            f"❌ **An error occurred:**\n`{err}`"
         )
 
     finally:
@@ -994,7 +984,7 @@ async def _execute_download(
 
 
 @on_callback_query(r"^ytdl_dl_([a-f0-9]{8})_(.*)$")
-async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
+async def handle_ytdl_download(client: Client, query: SafeCallbackQuery) -> None:
     """Handles format selection and routes to the appropriate download flow.
 
     For video formats and bestaudio fallbacks the download starts immediately.
@@ -1023,7 +1013,7 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
     url = session.get("url")
     media_type = session.get("type")
     if not isinstance(url, str) or media_type not in {"audio", "video"}:
-        await safe_edit_status_message(query.message, "❌ Session data is invalid.")
+        await query.message.edit_text("❌ Session data is invalid.")
         return
 
     is_audio = media_type == "audio"
@@ -1144,7 +1134,7 @@ async def handle_ytdl_download(client: Client, query: CallbackQuery) -> None:
 
 
 @on_callback_query(r"^ytdl_out_([a-f0-9]{8})_(.+?)_(native|mp3|mp4)$")
-async def handle_ytdl_output(client: Client, query: CallbackQuery) -> None:
+async def handle_ytdl_output(client: Client, query: SafeCallbackQuery) -> None:
     """Handles the output format container choice for audio and video downloads.
 
     Args:
@@ -1177,7 +1167,7 @@ async def handle_ytdl_output(client: Client, query: CallbackQuery) -> None:
     url = session.get("url")
     media_type = session.get("type")
     if not isinstance(url, str) or media_type not in {"audio", "video"}:
-        await safe_edit_status_message(query.message, "❌ Session data is invalid.")
+        await query.message.edit_text("❌ Session data is invalid.")
         return
 
     is_audio = media_type == "audio"
@@ -1212,7 +1202,7 @@ async def handle_ytdl_output(client: Client, query: CallbackQuery) -> None:
 
 
 @on_callback_query(r"^yts_([a-f0-9]{8})_(\d+)$")
-async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> None:
+async def handle_ytsearch_selection(client: Client, query: SafeCallbackQuery) -> None:
     """Converts a selected search result into a standard ytdl flow.
 
     Args:
@@ -1254,7 +1244,7 @@ async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> Non
     ytdl_state[ytdl_short_id] = {
         "url": video_url,
         "timestamp": time.time(),
-        "user_id": query.from_user.id,
+        "user_id": query.from_user.id if query.from_user else 0,
         "command_message_id": _origin_id,
     }
 
@@ -1301,7 +1291,7 @@ async def handle_ytsearch_selection(client: Client, query: CallbackQuery) -> Non
 
 
 @on_callback_query(r"^ytdl_cancel_([a-f0-9]{8})$")
-async def handle_ytdl_cancel(client: Client, query: CallbackQuery) -> None:
+async def handle_ytdl_cancel(client: Client, query: SafeCallbackQuery) -> None:
     """Cancels a pending ytdl selection and removes temporary state.
 
     Args:
