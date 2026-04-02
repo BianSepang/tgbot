@@ -8,13 +8,14 @@ dependencies = [
     "aiofiles>=24.1.0",
     "aiohttp<=3.13.3",
     "aiosqlite>=0.21.0",
+    "meval>=1.0.4",
     "google-api-python-client>=2.193.0",
     "google-auth>=2.49.1",
     "google-auth-httplib2>=0.3.1",
     "pillow>=12.1.1",
     "pyrofork>=2.3.69",
     "TgCrypto>=1.2.5",
-    "yt-dlp>=2026.3.13",
+    "yt-dlp[default]>=2026.3.13",
 ]
 
 [dependency-groups]
