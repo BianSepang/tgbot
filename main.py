@@ -15,6 +15,7 @@ from core.config import API_HASH, API_ID, BOT_TOKEN
 from core.handler import register_handlers
 from plugins import load_plugins
 from utils.aria2_client import start_daemon, stop_daemon
+from utils.lifecycle import restart_event
 from utils.state_db import close_db, init_db, pop_restart_message
 
 logging.basicConfig(
@@ -162,7 +163,7 @@ async def main() -> _ExitReason:
                             chat_id,
                         )
             await stop_event.wait()
-        if getattr(app, "wants_restart", False):
+        if restart_event.is_set():
             exit_reason = _ExitReason.RESTART
     except (OSError, ConnectionError, RuntimeError, RPCError) as exc:
         logger.error("Bot encountered an error: %s", exc)

@@ -9,6 +9,7 @@ from pyrogram import Client
 from core.filters import admin_filter
 from core.handler import command
 from core.message import SafeMessage
+from utils.lifecycle import restart_event
 from utils.state_db import save_restart_message
 
 logger = logging.getLogger(__name__)
@@ -31,9 +32,9 @@ async def shutdown_command(client: Client, message: SafeMessage) -> None:
     Returns:
         None
     """
+    del client
     await message.reply_text("Shutting down gracefully...")
     logger.info("Shutdown command received. Stopping bot...")
-    client.wants_restart = False
     os.kill(os.getpid(), signal.SIGTERM)
 
 
@@ -54,8 +55,9 @@ async def restart_command(client: Client, message: SafeMessage) -> None:
     Returns:
         None
     """
+    del client
     reply = await message.reply_text("Restarting bot...")
     logger.info("Restart command received. Restarting bot...")
     await save_restart_message(message.chat.id, reply.id)
-    client.wants_restart = True
+    restart_event.set()
     os.kill(os.getpid(), signal.SIGTERM)
