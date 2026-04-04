@@ -1,6 +1,7 @@
 """Interactive help menu handlers."""
 
 from pyrogram import Client
+from pyrogram.errors import RPCError
 from pyrogram.types import (
     InlineKeyboardButton,
     InlineKeyboardButtonBuy,
@@ -24,6 +25,7 @@ def get_categories_keyboard() -> InlineKeyboardMarkup:
         buttons.append(
             [InlineKeyboardButton(category, callback_data=f"help_cat_{category}")],
         )
+    buttons.append([InlineKeyboardButton("❌ Close", callback_data="help_close")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -43,10 +45,7 @@ async def help_command(client: Client, message: SafeMessage) -> None:
         await message.reply_text("No commands registered.")
         return
 
-    text = (
-        "**🤖 Bot Help Menu**\n\n"
-        "Please select a category below to see available commands:"
-    )
+    text = "**🤖 Bot Help Menu**\n\nPlease select a category below to see available commands:"
     await message.reply_text(text, reply_markup=get_categories_keyboard())
 
 
@@ -75,9 +74,7 @@ async def help_category_callback(client: Client, callback_query: SafeCallbackQue
             cmd_info["command"]
         ) or not await is_plugin_enabled(cmd_info["plugin"])
         disabled_tag = " [disabled]" if cmd_disabled else ""
-        text += (
-            f"• `/{cmd_info['command']}` - {cmd_info['description']}{disabled_tag}\n"
-        )
+        text += f"• `/{cmd_info['command']}` - {cmd_info['description']}{disabled_tag}\n"
 
     back_button = InlineKeyboardMarkup(
         [[InlineKeyboardButton("⬅️ Back", callback_data="help_back")]],
@@ -98,8 +95,30 @@ async def help_back_callback(client: Client, callback_query: SafeCallbackQuery) 
         None
     """
     del client
-    text = (
-        "**🤖 Bot Help Menu**\n\n"
-        "Please select a category below to see available commands:"
-    )
+    text = "**🤖 Bot Help Menu**\n\nPlease select a category below to see available commands:"
     await callback_query.edit_message_text(text, reply_markup=get_categories_keyboard())
+
+
+@on_callback_query("^help_close$")
+async def help_close_callback(client: Client, callback_query: SafeCallbackQuery) -> None:
+    """Silently deletes the help message and the original command on close.
+
+    Args:
+        client: Active bot client.
+        callback_query: Callback query from the Close button.
+
+    Returns:
+        None
+    """
+    del client
+    await callback_query.answer()
+    try:
+        await callback_query.message.delete()
+    except RPCError:
+        pass
+    reply = callback_query.message.reply_to_message
+    if reply is not None:
+        try:
+            await reply.delete()
+        except RPCError:
+            pass
