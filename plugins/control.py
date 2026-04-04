@@ -63,8 +63,7 @@ async def disable_handler(client: Client, message: SafeMessage) -> None:
 
     if in_cmd and in_plug:
         await message.reply_text(
-            f"⚠️ `{target}` matches both a command and a plugin.\n"
-            "Which do you want to disable?",
+            f"⚠️ `{target}` matches both a command and a plugin.\nWhich do you want to disable?",
             reply_markup=ambiguous_keyboard("dis", target),
         )
         return
@@ -121,8 +120,7 @@ async def enable_handler(client: Client, message: SafeMessage) -> None:
 
     if in_cmd and in_plug:
         await message.reply_text(
-            f"⚠️ `{target}` matches both a command and a plugin.\n"
-            "Which do you want to enable?",
+            f"⚠️ `{target}` matches both a command and a plugin.\nWhich do you want to enable?",
             reply_markup=ambiguous_keyboard("en", target),
         )
         return

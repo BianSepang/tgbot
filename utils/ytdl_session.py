@@ -52,8 +52,7 @@ def _get_session_state(client: Client, attr: str) -> dict[str, object]:
     stale = [
         k
         for k, v in state.items()
-        if not isinstance(v.get("timestamp"), (int, float))
-        or v.get("timestamp", 0) < cutoff
+        if not isinstance(v.get("timestamp"), (int, float)) or v.get("timestamp", 0) < cutoff
     ]
     for k in stale:
         del state[k]

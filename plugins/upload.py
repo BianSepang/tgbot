@@ -13,12 +13,6 @@ from pyrogram import Client
 from core.filters import admin_filter
 from core.handler import command
 from core.message import SafeMessage
-from utils.download_upload import (
-    build_progress_bar,
-    cleanup_file,
-    format_duration,
-    format_size,
-)
 from utils.aria2_client import (
     Aria2Status,
     add_uri,
@@ -26,6 +20,12 @@ from utils.aria2_client import (
     is_available,
     remove_download,
     tell_status,
+)
+from utils.download_upload import (
+    build_progress_bar,
+    cleanup_file,
+    format_duration,
+    format_size,
 )
 from utils.gdrive_client import DriveFileResult, set_public_permission, upload_to_drive
 from utils.ytdl_utils import validate_url
@@ -107,7 +107,9 @@ async def cancel_upload(chat_id: int, upload_id: str) -> bool:
 @command(
     "upload",
     category="Media",
-    description="Upload a file to Google Drive (reply to a file, provide a local path, or pass a URL).",
+    description=(
+        "Upload a file to Google Drive (reply to a file, provide a local path, or pass a URL)."
+    ),
     plugin="upload",
     usage="[reply to file | <path in downloads/> | <https://url>]",
     aliases=["gd"],
@@ -204,9 +206,7 @@ async def _run_upload(
         if reply is not None:
             media_name = _media_file_name(reply)
             if media_name is None:
-                await status_msg.edit_text(
-                    "❌ The replied message contains no downloadable media."
-                )
+                await status_msg.edit_text("❌ The replied message contains no downloadable media.")
                 return
 
             file_name = media_name
@@ -268,9 +268,7 @@ async def _run_upload(
                 ]
                 await status_msg.edit_text("\n".join(lines))
 
-            await status_msg.edit_text(
-                f"⬇️ **Downloading from Telegram...**\n\n{_cancel_footer}"
-            )
+            await status_msg.edit_text(f"⬇️ **Downloading from Telegram...**\n\n{_cancel_footer}")
             downloaded = await reply.download(file_name=dest_path, progress=_tg_progress)
             file_path = Path(str(downloaded))
             temp_downloaded = True
@@ -309,7 +307,7 @@ async def _run_upload(
                             if init_files:
                                 raw_path = str(init_files[0].get("path", ""))
                                 file_name = Path(raw_path).name if raw_path else ""
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         pass  # Polling loop will update file_name once available.
 
                     await status_msg.edit_text(
@@ -321,15 +319,13 @@ async def _run_upload(
                     while True:
                         try:
                             final_aria2_status = await tell_status(gid)
-                        except Exception:  # noqa: BLE001
+                        except Exception:
                             await asyncio.sleep(_URL_POLL_INTERVAL_SECONDS)
                             continue
 
                         aria2_state = str(final_aria2_status.get("status", ""))
                         total_url = int(final_aria2_status.get("totalLength", 0))
-                        completed_url = int(
-                            final_aria2_status.get("completedLength", 0)
-                        )
+                        completed_url = int(final_aria2_status.get("completedLength", 0))
                         speed_url = int(final_aria2_status.get("downloadSpeed", 0))
 
                         # Update filename once aria2c allocates the file.
@@ -350,23 +346,20 @@ async def _run_upload(
                             bar_url = build_progress_bar(pct_url)
                             elapsed_url = time.time() - url_dl_start
                             eta_url = (
-                                (total_url - completed_url) / speed_url
-                                if speed_url > 0
-                                else 0.0
+                                (total_url - completed_url) / speed_url if speed_url > 0 else 0.0
                             )
                             url_lines = [
                                 "🌐 **Downloading from URL...**",
                                 "",
                                 f"{bar_url} **{pct_url:.1f}%**",
-                                f"**Size:** {format_size(completed_url)} / {format_size(total_url)}",
+                                f"**Size:** {format_size(completed_url)}"
+                                f" / {format_size(total_url)}",
                                 f"**Speed:** {format_size(speed_url)}/s",
                                 f"**ETA:** {format_duration(eta_url, style='compact')}",
                                 f"**Elapsed:** {format_duration(elapsed_url, style='compact')}",
                                 _cancel_footer,
                             ]
-                            await status_msg.edit_text(
-                                "\n".join(url_lines)
-                            )
+                            await status_msg.edit_text("\n".join(url_lines))
 
                         await asyncio.sleep(_URL_POLL_INTERVAL_SECONDS)
 
@@ -376,15 +369,11 @@ async def _run_upload(
                             str(final_aria2_status.get("errorMessage", ""))
                             or f"error code {final_aria2_status.get('errorCode', '?')}"
                         )
-                        await status_msg.edit_text(
-                            f"❌ **Download failed:** `{err_msg}`"
-                        )
+                        await status_msg.edit_text(f"❌ **Download failed:** `{err_msg}`")
                         return
 
                     if aria2_state == "removed":
-                        await status_msg.edit_text(
-                            "❌ **Download was cancelled.**"
-                        )
+                        await status_msg.edit_text("❌ **Download was cancelled.**")
                         return
 
                     # Locate the downloaded file.
@@ -394,11 +383,7 @@ async def _run_upload(
                         first_file2 = aria2_files2[0]
                         if isinstance(first_file2, dict):
                             fp2 = first_file2.get("path")
-                            if (
-                                isinstance(fp2, str)
-                                and fp2
-                                and await aiofiles.os.path.isfile(fp2)
-                            ):
+                            if isinstance(fp2, str) and fp2 and await aiofiles.os.path.isfile(fp2):
                                 aria2_file_path = fp2
 
                     if aria2_file_path is None:
@@ -411,11 +396,11 @@ async def _run_upload(
                     file_name = file_path.name
                     temp_downloaded = True
 
-                except Exception as url_exc:  # noqa: BLE001
+                except Exception as url_exc:
                     if gid is not None:
                         try:
                             await remove_download(gid)
-                        except Exception:  # noqa: BLE001
+                        except Exception:
                             pass
                     raise url_exc
 
@@ -431,9 +416,7 @@ async def _run_upload(
                     return
 
                 if not await aiofiles.os.path.isfile(str(requested)):
-                    await status_msg.edit_text(
-                        f"❌ **File not found:** `{path_arg}`"
-                    )
+                    await status_msg.edit_text(f"❌ **File not found:** `{path_arg}`")
                     return
 
                 file_path = requested
@@ -534,7 +517,7 @@ async def _run_upload(
         if gid is not None:
             try:
                 await remove_download(gid)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         # Signal the Drive upload thread to abort after its current chunk.
         cancel_event.set()
@@ -542,7 +525,7 @@ async def _run_upload(
         await asyncio.sleep(1)
         await status_msg.delete()
         # Do not re-raise — let the finally block run cleanly.
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.error("Unexpected upload error: %s", exc, exc_info=True)
         await status_msg.edit_text(
             f"❌ **Upload failed:** `{str(exc)[:300]}`",

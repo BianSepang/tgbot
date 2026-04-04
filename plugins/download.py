@@ -4,15 +4,14 @@ import asyncio
 import logging
 import os
 import time
-
-import aiofiles.os
 import urllib.parse
 
+import aiofiles.os
 from pyrogram import Client
 
+from core.config import ADMIN_IDS
 from core.handler import command
 from core.message import SafeMessage
-from core.config import ADMIN_IDS
 from utils.aria2_client import (
     Aria2Status,
     ChatDownloadState,
@@ -300,9 +299,7 @@ async def _monitor_download(
                 async with state.lock:
                     if gid in state.entries:
                         state.entries[gid]["status"] = "error"
-                        state.entries[gid]["error_msg"] = (
-                            "File not found after download"
-                        )
+                        state.entries[gid]["error_msg"] = "File not found after download"
                     await _refresh_status_message(client, chat_id, state)
 
     except asyncio.CancelledError:
@@ -403,15 +400,11 @@ async def download_command(client: Client, message: SafeMessage) -> None:
 
     url = message.command[1]
     if not validate_url(url):
-        await message.reply_text(
-            "❌ **Invalid URL.** Only public HTTP/HTTPS URLs are supported."
-        )
+        await message.reply_text("❌ **Invalid URL.** Only public HTTP/HTTPS URLs are supported.")
         return
 
     if not message.from_user:
-        await message.reply_text(
-            "❌ Unable to determine your user identity for this request."
-        )
+        await message.reply_text("❌ Unable to determine your user identity for this request.")
         return
 
     chat_id = message.chat.id
@@ -604,15 +597,13 @@ async def cancel_command(client: Client, message: SafeMessage) -> None:
         return
 
     # --- /cancel <upload_id> (prefix match against active /upload operations) ---
-    from plugins.upload import cancel_upload, get_active_upload_ids  # noqa: PLC0415
+    from plugins.upload import cancel_upload, get_active_upload_ids
 
     upload_ids = get_active_upload_ids(chat_id)
     upload_matches = [uid for uid in upload_ids if uid.startswith(arg)]
 
     if not upload_matches:
-        await message.reply_text(
-            f"❌ No active download or upload with ID `{arg}` in this chat."
-        )
+        await message.reply_text(f"❌ No active download or upload with ID `{arg}` in this chat.")
         return
 
     if len(upload_matches) > 1:
@@ -654,9 +645,7 @@ async def _cancel_all(
     """
     async with state.lock:
         targets = [
-            gid
-            for gid, entry in state.entries.items()
-            if is_admin or entry["user_id"] == user_id
+            gid for gid, entry in state.entries.items() if is_admin or entry["user_id"] == user_id
         ]
 
     if not targets:
@@ -670,19 +659,15 @@ async def _cancel_all(
     )
 
     cancelled_gids: list[str] = []
-    for gid, result in zip(targets, rpc_results):
+    for gid, result in zip(targets, rpc_results, strict=False):
         if isinstance(result, BaseException):
             logger.warning("Failed to cancel GID %s via RPC: %s", gid, result)
         else:
             cancelled_gids.append(gid)
 
     if not cancelled_gids:
-        errors = ", ".join(
-            str(r) for r in rpc_results if isinstance(r, BaseException)
-        )
-        await message.reply_text(
-            f"❌ **Failed to cancel all downloads:**\n`{errors}`"
-        )
+        errors = ", ".join(str(r) for r in rpc_results if isinstance(r, BaseException))
+        await message.reply_text(f"❌ **Failed to cancel all downloads:**\n`{errors}`")
         return
 
     # 2. Reply immediately with the count of successfully cancelled downloads.

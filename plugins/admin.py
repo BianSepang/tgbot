@@ -33,7 +33,7 @@ async def shutdown_command(client: Client, message: SafeMessage) -> None:
     """
     await message.reply_text("Shutting down gracefully...")
     logger.info("Shutdown command received. Stopping bot...")
-    setattr(client, "wants_restart", False)
+    client.wants_restart = False
     os.kill(os.getpid(), signal.SIGTERM)
 
 
@@ -57,5 +57,5 @@ async def restart_command(client: Client, message: SafeMessage) -> None:
     reply = await message.reply_text("Restarting bot...")
     logger.info("Restart command received. Restarting bot...")
     await save_restart_message(message.chat.id, reply.id)
-    setattr(client, "wants_restart", True)
+    client.wants_restart = True
     os.kill(os.getpid(), signal.SIGTERM)

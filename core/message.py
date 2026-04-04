@@ -165,9 +165,7 @@ class SafeMessage:
             )
         except FloodWait as err:
             _v = err.value
-            await asyncio.sleep(
-                max(1.0, float(_v) if isinstance(_v, (int, float, str)) else 1.0)
-            )
+            await asyncio.sleep(max(1.0, float(_v) if isinstance(_v, (int, float, str)) else 1.0))
             try:
                 await self._msg.edit_text(
                     text,
@@ -198,9 +196,7 @@ class SafeMessage:
             )
         except FloodWait as err:
             _v = err.value
-            await asyncio.sleep(
-                max(1.0, float(_v) if isinstance(_v, (int, float, str)) else 1.0)
-            )
+            await asyncio.sleep(max(1.0, float(_v) if isinstance(_v, (int, float, str)) else 1.0))
             try:
                 await self._msg.delete(
                     **kwargs,  # pyright: ignore[reportArgumentType]
@@ -335,9 +331,7 @@ class SafeCallbackQuery:
             )
         except FloodWait as err:
             _v = err.value
-            await asyncio.sleep(
-                max(1.0, float(_v) if isinstance(_v, (int, float, str)) else 1.0)
-            )
+            await asyncio.sleep(max(1.0, float(_v) if isinstance(_v, (int, float, str)) else 1.0))
             try:
                 await self._query.edit_message_text(
                     text,
@@ -370,9 +364,7 @@ class SafeCallbackQuery:
             )
         except FloodWait as err:
             _v = err.value
-            await asyncio.sleep(
-                max(1.0, float(_v) if isinstance(_v, (int, float, str)) else 1.0)
-            )
+            await asyncio.sleep(max(1.0, float(_v) if isinstance(_v, (int, float, str)) else 1.0))
             try:
                 await self._query.answer(
                     text,

@@ -59,9 +59,7 @@ def is_available() -> bool:
     """
     if not ARIA2_AVAILABLE:
         return False
-    if _process is not None and _process.returncode is not None:
-        return False
-    return True
+    return not (_process is not None and _process.returncode is not None)
 
 
 # ---------------------------------------------------------------------------
@@ -82,13 +80,11 @@ async def start_daemon() -> None:
     Returns:
         None
     """
-    global _process, _session, ARIA2_AVAILABLE  # noqa: PLW0603
+    global _process, _session, ARIA2_AVAILABLE
 
     aria2c_bin = await asyncio.to_thread(shutil.which, "aria2c")
     if aria2c_bin is None:
-        logger.warning(
-            "aria2c binary not found on PATH. /download command will be unavailable."
-        )
+        logger.warning("aria2c binary not found on PATH. /download command will be unavailable.")
         ARIA2_AVAILABLE = False
         return
 
@@ -121,7 +117,7 @@ async def start_daemon() -> None:
     # Verify the RPC endpoint is reachable (retry a few times).
     for attempt in range(1, 6):
         try:
-            await _json_rpc("aria2.getVersion", [], timeout=2.0)
+            await _json_rpc("aria2.getVersion", [], rpc_timeout=2.0)
             ARIA2_AVAILABLE = True
             logger.info("aria2c daemon started on port 6800 (pid=%d)", _process.pid)
             return
@@ -139,7 +135,7 @@ async def stop_daemon() -> None:
     Returns:
         None
     """
-    global _process, _session, ARIA2_AVAILABLE  # noqa: PLW0603
+    global _process, _session, ARIA2_AVAILABLE
 
     if _session is not None:
         await _session.close()
@@ -149,11 +145,11 @@ async def stop_daemon() -> None:
         try:
             _process.terminate()
             await asyncio.wait_for(_process.wait(), timeout=5)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             _process.kill()
             try:
                 await asyncio.wait_for(_process.wait(), timeout=3)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.warning(
                     "aria2c process (pid=%d) did not exit after SIGKILL",
                     _process.pid,
@@ -187,28 +183,26 @@ async def _json_rpc(
     method: str,
     params: Sequence[object],
     *,
-    timeout: float = 10.0,
+    rpc_timeout: float = 10.0,
 ) -> object:
     """Sends a JSON-RPC 2.0 request to the aria2c daemon and returns the result.
 
     Args:
         method: aria2 JSON-RPC method name, e.g. ``"aria2.addUri"``.
         params: Positional parameters for the method.
-        timeout: Request timeout in seconds.  Defaults to ``10.0``.
+        rpc_timeout: Request timeout in seconds.  Defaults to ``10.0``.
 
     Returns:
         The ``"result"`` value from the JSON-RPC response.
 
     Raises:
         Aria2RPCError: If the response contains a JSON-RPC ``"error"`` field.
-        TimeoutError: If the request exceeds ``timeout`` seconds.
+        TimeoutError: If the request exceeds ``rpc_timeout`` seconds.
         aiohttp.ClientError: On network-level failures.
         RuntimeError: If the aiohttp session has not been initialised.
     """
     if _session is None:
-        raise RuntimeError(
-            "aiohttp session is not initialised; aria2c daemon may not be running"
-        )
+        raise RuntimeError("aiohttp session is not initialised; aria2c daemon may not be running")
 
     payload: dict[str, object] = {
         "jsonrpc": "2.0",
@@ -217,7 +211,7 @@ async def _json_rpc(
         "params": list(params),
     }
 
-    async with asyncio.timeout(timeout):
+    async with asyncio.timeout(rpc_timeout):
         async with _session.post(_JSONRPC_URL, json=payload) as resp:
             resp.raise_for_status()
             data = cast(dict[str, object], await resp.json())
@@ -270,7 +264,7 @@ async def add_uri(
     try:
         result = await _json_rpc("aria2.addUri", params)
         return str(result)
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         raise TimeoutError("aria2c RPC timed out while adding URI") from exc
 
 
@@ -294,7 +288,7 @@ async def remove_download(gid: str) -> None:
                 await _json_rpc("aria2.forceRemove", [gid])
             except Aria2RPCError:
                 pass
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         raise TimeoutError("aria2c RPC timed out while cancelling download") from exc
 
 
@@ -310,7 +304,7 @@ async def tell_status(gid: str) -> Aria2Status:
     try:
         raw = cast(
             dict[str, object],
-            await _json_rpc("aria2.tellStatus", [gid], timeout=5.0),
+            await _json_rpc("aria2.tellStatus", [gid], rpc_timeout=5.0),
         )
         files = cast(list[dict[str, object]], raw.get("files", []))
         return Aria2Status(
@@ -323,10 +317,8 @@ async def tell_status(gid: str) -> Aria2Status:
             errorCode=str(raw.get("errorCode", "")),
             errorMessage=str(raw.get("errorMessage", "")),
         )
-    except asyncio.TimeoutError as exc:
-        raise TimeoutError(
-            f"aria2c RPC timed out while querying status for {gid}"
-        ) from exc
+    except TimeoutError as exc:
+        raise TimeoutError(f"aria2c RPC timed out while querying status for {gid}") from exc
 
 
 async def get_option(gid: str) -> dict[str, str]:
@@ -348,13 +340,11 @@ async def get_option(gid: str) -> dict[str, str]:
     try:
         raw = cast(
             dict[str, str],
-            await _json_rpc("aria2.getOption", [gid], timeout=5.0),
+            await _json_rpc("aria2.getOption", [gid], rpc_timeout=5.0),
         )
         return raw
-    except asyncio.TimeoutError as exc:
-        raise TimeoutError(
-            f"aria2c RPC timed out while querying options for {gid}"
-        ) from exc
+    except TimeoutError as exc:
+        raise TimeoutError(f"aria2c RPC timed out while querying options for {gid}") from exc
 
 
 async def tell_active() -> list[Aria2Status]:
@@ -366,7 +356,7 @@ async def tell_active() -> list[Aria2Status]:
     try:
         raw_list = cast(
             list[dict[str, object]],
-            await _json_rpc("aria2.tellActive", [], timeout=5.0),
+            await _json_rpc("aria2.tellActive", [], rpc_timeout=5.0),
         )
         results: list[Aria2Status] = []
         for raw in raw_list:
@@ -384,10 +374,8 @@ async def tell_active() -> list[Aria2Status]:
                 ),
             )
         return results
-    except asyncio.TimeoutError as exc:
-        raise TimeoutError(
-            "aria2c RPC timed out while querying active downloads"
-        ) from exc
+    except TimeoutError as exc:
+        raise TimeoutError("aria2c RPC timed out while querying active downloads") from exc
 
 
 async def health_check() -> bool:
@@ -402,9 +390,9 @@ async def health_check() -> bool:
     """
 
     try:
-        await _json_rpc("aria2.getVersion", [], timeout=5.0)
+        await _json_rpc("aria2.getVersion", [], rpc_timeout=5.0)
         return True
-    except (asyncio.TimeoutError, aiohttp.ClientError, OSError):
+    except (TimeoutError, aiohttp.ClientError, OSError):
         logger.warning("aria2c health check failed; attempting restart...")
 
     await stop_daemon()
@@ -550,8 +538,7 @@ def build_status_text(state: ChatDownloadState) -> str:
         match status:
             case "pending":
                 blocks.append(
-                    f"{idx}. `{display_name}`\n"
-                    f"   **GID:** `{gid_short}` | **Status:** ⏳ Queued"
+                    f"{idx}. `{display_name}`\n   **GID:** `{gid_short}` | **Status:** ⏳ Queued"
                 )
             case "downloading":
                 pct = entry["progress_pct"]
@@ -568,9 +555,7 @@ def build_status_text(state: ChatDownloadState) -> str:
                     if total > 0
                     else f"   **Downloaded:** {format_size(downloaded)}"
                 )
-                speed_text = (
-                    f" | **Speed:** {format_size(speed)}/s" if speed > 0 else ""
-                )
+                speed_text = f" | **Speed:** {format_size(speed)}/s" if speed > 0 else ""
 
                 blocks.append(
                     f"{idx}. `{display_name}`\n"
@@ -608,11 +593,7 @@ def build_status_text(state: ChatDownloadState) -> str:
                         if total > 0
                         else f"   **Uploaded:** {format_size(uploaded)}"
                     )
-                    speed_text = (
-                        f" | **Speed:** {format_size(up_speed)}/s"
-                        if up_speed > 0
-                        else ""
-                    )
+                    speed_text = f" | **Speed:** {format_size(up_speed)}/s" if up_speed > 0 else ""
 
                     blocks.append(
                         f"{idx}. `{display_name}`\n"
@@ -640,12 +621,8 @@ def build_status_text(state: ChatDownloadState) -> str:
                 )
             case "error":
                 err = entry["error_msg"] or "unknown error"
-                blocks.append(
-                    f"{idx}. `{display_name}`\n   **GID:** `{gid_short}` | ❌ {err}"
-                )
+                blocks.append(f"{idx}. `{display_name}`\n   **GID:** `{gid_short}` | ❌ {err}")
             case "cancelled":
-                blocks.append(
-                    f"{idx}. `{display_name}`\n   **GID:** `{gid_short}` | 🚫 Cancelled"
-                )
+                blocks.append(f"{idx}. `{display_name}`\n   **GID:** `{gid_short}` | 🚫 Cancelled")
 
     return "\n\n".join(blocks)

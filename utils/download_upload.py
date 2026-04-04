@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 import aiofiles.os
-from core.message import SafeMessage
 
+from core.message import SafeMessage
 
 UPLOAD_UPDATE_INTERVAL_SECONDS = 5.0
 
@@ -41,7 +41,7 @@ def build_progress_bar(
         A progress bar string like ``[####------]``.
     """
     clamped = max(0.0, min(100.0, percentage))
-    filled = int(round((clamped / 100.0) * width))
+    filled = round((clamped / 100.0) * width)
     return f"[{filled_char * filled}{empty_char * (width - filled)}]"
 
 

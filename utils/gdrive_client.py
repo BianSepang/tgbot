@@ -75,7 +75,7 @@ async def _get_access_token(session: aiohttp.ClientSession) -> str:
         RuntimeError: When Google Drive is not configured or the token
             exchange with Google's OAuth 2.0 endpoint fails.
     """
-    global _cached_token, _token_expiry  # noqa: PLW0603
+    global _cached_token, _token_expiry
 
     now = time.time()
     if _cached_token and now < _token_expiry - _TOKEN_REFRESH_MARGIN:
@@ -88,12 +88,11 @@ async def _get_access_token(session: aiohttp.ClientSession) -> str:
         if _cached_token and now < _token_expiry - _TOKEN_REFRESH_MARGIN:
             return _cached_token
 
-        from core.config import GDRIVE_SERVICE_ACCOUNT_FILE  # noqa: PLC0415
+        from core.config import GDRIVE_SERVICE_ACCOUNT_FILE
 
         if GDRIVE_SERVICE_ACCOUNT_FILE is None:
             raise RuntimeError(
-                "Google Drive is not configured. "
-                "Set [gdrive] service_account_file in config.toml."
+                "Google Drive is not configured. Set [gdrive] service_account_file in config.toml."
             )
 
         from google.auth import crypt as google_crypt  # type: ignore[import-untyped]
@@ -126,9 +125,7 @@ async def _get_access_token(session: aiohttp.ClientSession) -> str:
         ) as resp:
             if resp.status != 200:
                 body = await resp.text()
-                raise RuntimeError(
-                    f"Token refresh failed ({resp.status}): {body[:300]}"
-                )
+                raise RuntimeError(f"Token refresh failed ({resp.status}): {body[:300]}")
             token_data: dict[str, str | int] = await resp.json()
 
         _cached_token = str(token_data["access_token"])
@@ -175,7 +172,7 @@ async def _check_upload_status(
                     last_confirmed = int(range_header.split("-", 1)[1])
                     return last_confirmed + 1, None
                 return 0, None
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return 0, None
 
@@ -234,15 +231,11 @@ async def _upload_chunk_with_retry(
                         status=resp.status,
                         message=body[:200],
                     )
-                raise RuntimeError(
-                    f"Drive upload chunk error {resp.status}: {body[:200]}"
-                )
+                raise RuntimeError(f"Drive upload chunk error {resp.status}: {body[:200]}")
         except (TimeoutError, aiohttp.ClientError) as exc:
             last_exc = exc
             # Query the session — the chunk may have arrived despite the error.
-            _confirmed, resume_meta = await _check_upload_status(
-                session, upload_url, total
-            )
+            _confirmed, resume_meta = await _check_upload_status(session, upload_url, total)
             if resume_meta is not None:
                 # Upload completed; we just missed the 200/201 response.
                 return resume_meta
@@ -290,7 +283,7 @@ async def upload_to_drive(
         aiohttp.ClientError: On unrecoverable network errors after all retries.
         OSError: When the source file cannot be read.
     """
-    from core.config import GDRIVE_FOLDER_ID  # noqa: PLC0415
+    from core.config import GDRIVE_FOLDER_ID
 
     resolved_path = Path(file_path)
     resolved_folder_id: str | None = folder_id or GDRIVE_FOLDER_ID
@@ -329,8 +322,7 @@ async def upload_to_drive(
             if init_resp.status not in (200, 201):
                 body = await init_resp.text()
                 raise RuntimeError(
-                    f"Failed to initiate resumable upload: "
-                    f"{init_resp.status} {body[:300]}"
+                    f"Failed to initiate resumable upload: {init_resp.status} {body[:300]}"
                 )
             upload_url: str = init_resp.headers["Location"]
 
@@ -354,9 +346,7 @@ async def upload_to_drive(
                 if meta_or_none is not None:
                     # Final chunk acknowledged by Drive — fire completion callback.
                     if progress_callback is not None:
-                        asyncio.create_task(
-                            progress_callback(total_bytes, total_bytes)
-                        )
+                        asyncio.create_task(progress_callback(total_bytes, total_bytes))
                     return {
                         "id": str(meta_or_none.get("id", "")),
                         "name": str(meta_or_none.get("name", file_name)),

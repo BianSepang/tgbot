@@ -23,3 +23,29 @@ dev = [
     "pyright>=1.1.408",
     "ruff>=0.15.7",
 ]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",     # pycodestyle errors
+    "W",     # pycodestyle warnings
+    "F",     # pyflakes
+    "I",     # isort (import sorting)
+    "UP",    # pyupgrade (modern Python syntax)
+    "ASYNC", # flake8-async (async anti-patterns)
+    "B",     # flake8-bugbear
+    "SIM",   # flake8-simplify
+    "RUF",   # ruff-specific rules
+]
+ignore = [
+    "SIM105",  # contextlib.suppress — project uses try/except for FloodWait retry
+    "RUF001",  # ambiguous unicode — intentional in user-facing strings
+    "RUF006",  # dangling asyncio.create_task — tasks stored in state objects
+    "ASYNC240", # sync Path methods — project uses asyncio, not trio/anyio
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["core", "plugins", "utils"]

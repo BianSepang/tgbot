@@ -9,9 +9,9 @@ import re
 import shutil
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Callable, TypedDict, cast
+from typing import TypedDict, cast
 
 import aiofiles.os
 import yt_dlp
@@ -111,7 +111,7 @@ async def _ffprobe_metadata(file_path: str) -> dict[str, int | None]:
         )
         try:
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             proc.kill()
             await proc.wait()
             return result
@@ -568,7 +568,7 @@ async def _run_ffmpeg(args: list[str]) -> bool:
         )
         try:
             await asyncio.wait_for(proc.communicate(), timeout=600)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             proc.kill()
             await proc.wait()
             return False
@@ -685,12 +685,12 @@ async def _download_thumbnail_for_info(
     thumb_dest = media_base_path + ".jpg"
 
     def _fetch() -> None:
-        req = urllib.request.Request(  # noqa: S310
+        req = urllib.request.Request(
             thumb_url,
             headers={"User-Agent": "Mozilla/5.0"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 data: bytes = resp.read()
             with open(thumb_dest, "wb") as fh:
                 fh.write(data)
@@ -809,9 +809,7 @@ async def postprocess_aria2_download(
     ext = os.path.splitext(str(resolved))[1].lstrip(".")
 
     raw_duration = info.get("duration")
-    duration: int | None = (
-        int(raw_duration) if isinstance(raw_duration, (int, float)) else None
-    )
+    duration: int | None = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
     raw_width = info.get("width")
     width: int | None = raw_width if isinstance(raw_width, int) else None
     raw_height = info.get("height")
@@ -993,9 +991,7 @@ async def download_video(
             file_path,
         )
         base_path = os.path.splitext(file_path)[0]
-        file_path = (
-            await _find_file_by_extensions(base_path, _VIDEO_EXTENSIONS) or file_path
-        )
+        file_path = await _find_file_by_extensions(base_path, _VIDEO_EXTENSIONS) or file_path
 
     # Guard against path-traversal: ensure the resolved path stays inside
     # the downloads directory.
@@ -1010,9 +1006,7 @@ async def download_video(
 
     # Extract duration / width / height from yt-dlp info.
     raw_duration = info.get("duration")
-    duration: int | None = (
-        int(raw_duration) if isinstance(raw_duration, (int, float)) else None
-    )
+    duration: int | None = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
     raw_width = info.get("width")
     width: int | None = raw_width if isinstance(raw_width, int) else None
     raw_height = info.get("height")

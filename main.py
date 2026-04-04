@@ -11,9 +11,9 @@ from pyrogram import Client
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, RPCError
 
-from core.config import API_ID, API_HASH, BOT_TOKEN
-from plugins import load_plugins
+from core.config import API_HASH, API_ID, BOT_TOKEN
 from core.handler import register_handlers
+from plugins import load_plugins
 from utils.aria2_client import start_daemon, stop_daemon
 from utils.state_db import close_db, init_db, pop_restart_message
 
@@ -47,9 +47,7 @@ def _restart_process() -> None:
     """
     count = int(os.environ.get(_RESTART_COUNT_ENV, "0")) + 1
     if count > MAX_RESTARTS:
-        logger.error(
-            "Exceeded maximum restart attempts (%d). Exiting.", MAX_RESTARTS
-        )
+        logger.error("Exceeded maximum restart attempts (%d). Exiting.", MAX_RESTARTS)
         sys.exit(1)
     logger.info("Restarting process (attempt %d/%d)...", count, MAX_RESTARTS)
     new_env = {**os.environ, _RESTART_COUNT_ENV: str(count)}
@@ -141,9 +139,7 @@ async def main() -> _ExitReason:
             if restart_info is not None:
                 chat_id, message_id = restart_info
                 try:
-                    await app.edit_message_text(
-                        chat_id, message_id, "Bot restarted successfully."
-                    )
+                    await app.edit_message_text(chat_id, message_id, "Bot restarted successfully.")
                 except FloodWait as _fw:
                     _v = _fw.value
                     await asyncio.sleep(
@@ -159,9 +155,7 @@ async def main() -> _ExitReason:
                     pass
                 except Exception:
                     try:
-                        await app.send_message(
-                            chat_id, "Bot restarted successfully."
-                        )
+                        await app.send_message(chat_id, "Bot restarted successfully.")
                     except Exception:
                         logger.exception(
                             "Could not send restart confirmation to chat %d",

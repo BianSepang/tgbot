@@ -89,14 +89,13 @@ async def eval_handler(client: Client, message: SafeMessage) -> None:
     async def _eval() -> tuple[str, object | None]:
         try:
             return "", await meval(code, globals(), **eval_vars)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             tb = traceback.extract_tb(exc.__traceback__)
             first_idx = next(
                 (
                     i
                     for i, f in enumerate(tb)
-                    if f.filename == "<string>"
-                    or f.filename.endswith("ast.py")
+                    if f.filename == "<string>" or f.filename.endswith("ast.py")
                 ),
                 -1,
             )
@@ -180,7 +179,7 @@ async def shell_handler(client: Client, message: SafeMessage) -> None:
             proc.communicate(),
             timeout=120.0,
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         if proc is not None:
             proc.kill()
             await proc.communicate()
@@ -210,9 +209,7 @@ async def shell_handler(client: Client, message: SafeMessage) -> None:
     el_str = _fmt_elapsed(elapsed)
 
     respond_text = (
-        f"**Input:**\n```bash\n{snip}\n```\n\n"
-        f"**Output:**\n```\n{out}\n```{err_str}\n"
-        f"Time: {el_str}"
+        f"**Input:**\n```bash\n{snip}\n```\n\n**Output:**\n```\n{out}\n```{err_str}\nTime: {el_str}"
     )
 
     if len(respond_text) > 4096:

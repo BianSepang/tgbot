@@ -103,7 +103,7 @@ def command(
         )
 
         cmd_filter: Filter = (
-            filters.command(name) if not aliases else filters.command([name] + aliases)  # pyright: ignore[reportArgumentType]
+            filters.command(name) if not aliases else filters.command([name, *aliases])  # pyright: ignore[reportArgumentType]
         )
         composed: Filter = cmd_filter & enabled_filter(name, plugin)
         if extra_filters is not None:
@@ -200,9 +200,7 @@ def register_handlers(client: Client) -> None:
         None
     """
     if not _pending_handlers:
-        logger.warning(
-            "register_handlers called with an empty handler queue; nothing to register."
-        )
+        logger.warning("register_handlers called with an empty handler queue; nothing to register.")
         return
     for entry in _pending_handlers:
         match entry:

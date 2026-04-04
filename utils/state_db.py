@@ -36,7 +36,7 @@ async def _get_conn() -> aiosqlite.Connection:
     Returns:
         The shared ``aiosqlite.Connection`` instance.
     """
-    global _conn  # noqa: PLW0603
+    global _conn
     if _conn is None:
         _conn = await aiosqlite.connect(_DB_PATH)
     return _conn
@@ -50,7 +50,7 @@ async def close_db() -> None:
     Returns:
         None
     """
-    global _conn  # noqa: PLW0603
+    global _conn
     if _conn is not None:
         await _conn.close()
         _conn = None
@@ -321,9 +321,7 @@ async def pop_restart_message() -> tuple[int, int] | None:
         or ``None`` if no restart is pending.
     """
     conn = await _get_conn()
-    async with conn.execute(
-        "SELECT chat_id, message_id FROM restart_state WHERE id = 1"
-    ) as cursor:
+    async with conn.execute("SELECT chat_id, message_id FROM restart_state WHERE id = 1") as cursor:
         row = await cursor.fetchone()
     if row is None:
         return None

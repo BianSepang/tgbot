@@ -55,9 +55,7 @@ if not all([API_ID, API_HASH, BOT_TOKEN]):
     sys.exit(1)
 
 if not ADMIN_IDS:
-    logger.warning(
-        "No admin IDs configured in config.toml. Admin commands will be inaccessible."
-    )
+    logger.warning("No admin IDs configured in config.toml. Admin commands will be inaccessible.")
 
 YTDL_CONFIG: YtdlConfig = cast(YtdlConfig, config.get("ytdl", {}))
 

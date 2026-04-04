@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from typing import Literal, cast
 
 import aiofiles.os
-
 from pyrogram import Client
 from pyrogram.types import (
     InlineKeyboardButton,
@@ -32,10 +31,10 @@ from utils.download_upload import (
 )
 from utils.ytdl_session import get_ytdl_state, get_ytsearch_state
 from utils.ytdl_utils import (
-    _AdaptiveStreamError,
     DownloadProgress,
     DownloadResult,
     ExtractResult,
+    _AdaptiveStreamError,
     download_video,
     extract_for_aria2,
     fetch_formats,
@@ -46,7 +45,6 @@ from utils.ytdl_utils import (
     validate_format_id,
     validate_url,
 )
-
 
 logger = logging.getLogger(__name__)
 
@@ -130,9 +128,7 @@ async def ytdl_command(client: Client, message: SafeMessage) -> None:
             )
             return
         if not message.from_user:
-            await message.reply_text(
-                "❌ Unable to determine your user identity for this request."
-            )
+            await message.reply_text("❌ Unable to determine your user identity for this request.")
             return
         short_id = uuid.uuid4().hex[:8]
 
@@ -158,13 +154,9 @@ async def ytdl_command(client: Client, message: SafeMessage) -> None:
             ],
         )
 
-        await message.reply_text(
-            "What would you like to download?", reply_markup=keyboard
-        )
+        await message.reply_text("What would you like to download?", reply_markup=keyboard)
     else:
-        status_msg = await message.reply_text(
-            f"🔍 **Searching YouTube for:** `{input_text}`..."
-        )
+        status_msg = await message.reply_text(f"🔍 **Searching YouTube for:** `{input_text}`...")
 
         try:
             info = await fetch_search_results(input_text)
@@ -191,9 +183,7 @@ async def ytdl_command(client: Client, message: SafeMessage) -> None:
             for i, entry in enumerate(entries):
                 title = entry.get("title", "Unknown Title")
                 title_text = title if isinstance(title, str) else "Unknown Title"
-                display_title = (
-                    f"{title_text[:40]}..." if len(title_text) > 40 else title_text
-                )
+                display_title = f"{title_text[:40]}..." if len(title_text) > 40 else title_text
                 buttons.append(
                     [
                         InlineKeyboardButton(
@@ -252,9 +242,7 @@ def _build_video_format_buttons(
         else:
             existing_vbr_raw = existing.get("vbr")
             existing_vbr = (
-                float(existing_vbr_raw)
-                if isinstance(existing_vbr_raw, (int, float))
-                else 0.0
+                float(existing_vbr_raw) if isinstance(existing_vbr_raw, (int, float)) else 0.0
             )
             if vbr > existing_vbr:
                 best_video[key] = fmt
@@ -533,9 +521,7 @@ async def _monitor_download_progress(
                 0.0,
             )
             downloaded_bytes = status_state.get("downloaded_bytes", 0.0)
-            progress_pct = (
-                (downloaded_bytes * 100.0 / total_bytes) if total_bytes > 0 else 0.0
-            )
+            progress_pct = (downloaded_bytes * 100.0 / total_bytes) if total_bytes > 0 else 0.0
             logger.info(
                 "[%s] phase=downloading progress=%.1f%% downloaded=%.2fMB",
                 short_id,
@@ -600,8 +586,7 @@ async def _monitor_aria2_downloads(
             aria2_status = str(st.get("status", ""))
             if aria2_status == "error":
                 err_msg = (
-                    str(st.get("errorMessage", ""))
-                    or f"error code {st.get('errorCode', '?')}"
+                    str(st.get("errorMessage", "")) or f"error code {st.get('errorCode', '?')}"
                 )
                 raise RuntimeError(f"aria2c download error: {err_msg}")
             if aria2_status == "removed":
@@ -968,9 +953,7 @@ async def _execute_download(
 
     except (DownloadError, OSError, RuntimeError, ValueError) as err:
         logger.error("ytdl error: %s", err, exc_info=True)
-        await query.message.edit_text(
-            f"❌ **An error occurred:**\n`{err}`"
-        )
+        await query.message.edit_text(f"❌ **An error occurred:**\n`{err}`")
 
     finally:
         if file_path and await aiofiles.os.path.exists(file_path):
@@ -1050,9 +1033,7 @@ async def handle_ytdl_download(client: Client, query: SafeCallbackQuery) -> None
                 ],
             ],
         )
-        await query.edit_message_text(
-            "Choose the output format:", reply_markup=keyboard
-        )
+        await query.edit_message_text("Choose the output format:", reply_markup=keyboard)
         return
 
     if is_audio:
