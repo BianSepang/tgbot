@@ -17,14 +17,21 @@ from utils.state_db import is_command_enabled, is_plugin_enabled
 def get_categories_keyboard() -> InlineKeyboardMarkup:
     """Builds inline keyboard rows for all registered help categories.
 
+    Categories are grouped three per row for a compact layout. The close
+    button always occupies its own dedicated final row.
+
     Returns:
-        Inline keyboard with one category per row.
+        Inline keyboard with up to three category buttons per row.
     """
-    buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
-    for category in HELP_REGISTRY:
-        buttons.append(
-            [InlineKeyboardButton(category, callback_data=f"help_cat_{category}")],
-        )
+    _row_size = 3
+    categories = list(HELP_REGISTRY.keys())
+    buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = [
+        [
+            InlineKeyboardButton(cat, callback_data=f"help_cat_{cat}")
+            for cat in categories[i : i + _row_size]
+        ]
+        for i in range(0, len(categories), _row_size)
+    ]
     buttons.append([InlineKeyboardButton("❌ Close", callback_data="help_close")])
     return InlineKeyboardMarkup(buttons)
 
@@ -77,7 +84,12 @@ async def help_category_callback(client: Client, callback_query: SafeCallbackQue
         text += f"• `/{cmd_info['command']}` - {cmd_info['description']}{disabled_tag}\n"
 
     back_button = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("⬅️ Back", callback_data="help_back")]],
+        [
+            [
+                InlineKeyboardButton("⬅️ Back", callback_data="help_back"),
+                InlineKeyboardButton("❌ Close", callback_data="help_close"),
+            ]
+        ],
     )
 
     await callback_query.edit_message_text(text, reply_markup=back_button)
