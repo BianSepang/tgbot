@@ -22,12 +22,10 @@ from core.handler import command, on_callback_query
 from core.message import SafeCallbackQuery, SafeMessage
 from utils import aria2_client as _aria2
 from utils.download_upload import (
-    DownloadStatusState,
-    UploadProgressState,
-    build_download_status_text,
+    StatusEntry,
+    build_panel_text,
     cleanup_file,
     format_duration,
-    upload_progress,
 )
 from utils.ytdl_session import get_ytdl_state, get_ytsearch_state
 from utils.ytdl_utils import (
@@ -456,10 +454,11 @@ async def handle_ytdl_type_selection(client: Client, query: SafeCallbackQuery) -
 async def _monitor_download_progress(
     download_future: asyncio.Future[DownloadResult],
     progress_queue: asyncio.Queue[DownloadProgress],
-    status_state: DownloadStatusState,
+    status_entry: StatusEntry,
     message: SafeMessage,
     format_id: str,
     short_id: str,
+    start_time: float,
 ) -> DownloadResult:
     """Drains the progress queue and updates the UI while a download runs.
 
@@ -470,10 +469,11 @@ async def _monitor_download_progress(
         download_future: Future wrapping the ``download_video`` executor call.
         progress_queue: Queue receiving yt-dlp progress payloads from the
             download thread.
-        status_state: Mutable state dict tracking aggregate download progress.
+        status_entry: Mutable :class:`StatusEntry` dict tracking download progress.
         message: Telegram message used for status edits.
         format_id: yt-dlp format selector (for display).
         short_id: Session identifier (for logging).
+        start_time: Unix timestamp when the download phase started.
 
     Returns:
         The ``DownloadResult`` produced by the download future on completion.
@@ -481,7 +481,7 @@ async def _monitor_download_progress(
     last_ui_update = 0.0
     last_terminal_update = 0.0
     await message.edit_text(
-        build_download_status_text(format_id, status_state),
+        build_panel_text([status_entry], "📋 **Media**"),
     )
     logger.info("[%s] phase=downloading", short_id)
 
@@ -494,39 +494,40 @@ async def _monitor_download_progress(
                 break
 
             drained = True
-            for key, field_type in (
-                ("status", str),
-                ("downloaded_bytes", (int, float)),
-                ("total_bytes", (int, float)),
-                ("total_bytes_estimate", (int, float)),
-                ("speed", (int, float)),
-                ("eta", (int, float)),
+            for update_key, entry_key in (
+                ("downloaded_bytes", "current_bytes"),
+                ("total_bytes", "total_bytes"),
+                ("speed", "speed"),
+                ("eta", "eta"),
             ):
-                val = update.get(key)
-                if isinstance(val, field_type):
-                    status_state[key] = (  # pyright: ignore[reportIndexIssue]
-                        float(val) if isinstance(val, (int, float)) else val
-                    )
+                val = update.get(update_key)
+                if isinstance(val, (int, float)):
+                    status_entry[entry_key] = float(val)  # type: ignore[literal-required]
+
+            # Use total_bytes_estimate as fallback when total_bytes is unknown.
+            if status_entry["total_bytes"] == 0.0:
+                tbest = update.get("total_bytes_estimate")
+                if isinstance(tbest, (int, float)):
+                    status_entry["total_bytes"] = float(tbest)
+
+            dl = status_entry["current_bytes"]
+            tot = status_entry["total_bytes"]
+            status_entry["progress_pct"] = (dl * 100.0 / tot) if tot > 0 else 0.0
+            status_entry["elapsed"] = time.time() - start_time
 
         now = time.time()
         if drained and now - last_ui_update >= STATUS_UPDATE_INTERVAL_SECONDS:
             await message.edit_text(
-                build_download_status_text(format_id, status_state),
+                build_panel_text([status_entry], "📋 **Media**"),
             )
             last_ui_update = now
 
         if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
-            total_bytes = status_state.get("total_bytes") or status_state.get(
-                "total_bytes_estimate",
-                0.0,
-            )
-            downloaded_bytes = status_state.get("downloaded_bytes", 0.0)
-            progress_pct = (downloaded_bytes * 100.0 / total_bytes) if total_bytes > 0 else 0.0
             logger.info(
                 "[%s] phase=downloading progress=%.1f%% downloaded=%.2fMB",
                 short_id,
-                progress_pct,
-                downloaded_bytes / (1024 * 1024),
+                status_entry["progress_pct"],
+                status_entry["current_bytes"] / (1024 * 1024),
             )
             last_terminal_update = now
 
@@ -537,10 +538,11 @@ async def _monitor_download_progress(
 
 async def _monitor_aria2_downloads(
     gids: list[str],
-    status_state: DownloadStatusState,
+    status_entry: StatusEntry,
     message: SafeMessage,
     format_id: str,
     short_id: str,
+    start_time: float,
 ) -> None:
     """Polls the aria2c RPC daemon for a set of GIDs and updates the Telegram UI.
 
@@ -551,11 +553,11 @@ async def _monitor_aria2_downloads(
 
     Args:
         gids: aria2c download GIDs to monitor — one per stream.
-        status_state: Mutable :class:`DownloadStatusState` dict passed to
-            :func:`build_download_status_text` for rendering the progress bar.
+        status_entry: Mutable :class:`StatusEntry` dict used for progress display.
         message: Telegram message to update with download progress.
         format_id: Format selector string used in the status display.
         short_id: Session identifier for log context.
+        start_time: Unix timestamp when the download phase started.
 
     Returns:
         None
@@ -567,7 +569,7 @@ async def _monitor_aria2_downloads(
     last_ui_update = 0.0
     last_terminal_update = 0.0
     await message.edit_text(
-        build_download_status_text(format_id, status_state),
+        build_panel_text([status_entry], "📋 **Media**"),
     )
 
     while True:
@@ -599,38 +601,44 @@ async def _monitor_aria2_downloads(
             completed_bytes += int(st.get("completedLength", 0))
             total_speed += int(st.get("downloadSpeed", 0))
 
-        status_state["downloaded_bytes"] = completed_bytes
-        status_state["total_bytes"] = total_bytes
-        status_state["speed"] = total_speed
-        if total_speed > 0 and total_bytes > completed_bytes:
-            status_state["eta"] = (total_bytes - completed_bytes) / total_speed
-        else:
-            status_state["eta"] = 0.0
+        status_entry["current_bytes"] = completed_bytes
+        status_entry["total_bytes"] = total_bytes
+        status_entry["speed"] = total_speed
+        status_entry["eta"] = (
+            (total_bytes - completed_bytes) / total_speed
+            if total_speed > 0 and total_bytes > completed_bytes
+            else 0.0
+        )
+        status_entry["progress_pct"] = (
+            (completed_bytes * 100.0 / total_bytes) if total_bytes > 0 else 0.0
+        )
+        status_entry["elapsed"] = time.time() - start_time
 
         now = time.time()
         if now - last_ui_update >= STATUS_UPDATE_INTERVAL_SECONDS:
             await message.edit_text(
-                build_download_status_text(format_id, status_state),
+                build_panel_text([status_entry], "📋 **Media**"),
             )
             last_ui_update = now
 
         if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
-            pct = (completed_bytes * 100.0 / total_bytes) if total_bytes > 0 else 0.0
             logger.info(
                 "[%s] aria2c progress=%.1f%% speed=%.2f MB/s",
                 short_id,
-                pct,
+                status_entry["progress_pct"],
                 total_speed / (1024 * 1024),
             )
             last_terminal_update = now
 
         if all_done:
-            status_state["downloaded_bytes"] = total_bytes
-            status_state["total_bytes"] = total_bytes
-            status_state["speed"] = 0.0
-            status_state["eta"] = 0.0
+            status_entry["current_bytes"] = total_bytes
+            status_entry["total_bytes"] = total_bytes
+            status_entry["speed"] = 0.0
+            status_entry["eta"] = 0.0
+            status_entry["progress_pct"] = 100.0
+            status_entry["elapsed"] = time.time() - start_time
             await message.edit_text(
-                build_download_status_text(format_id, status_state),
+                build_panel_text([status_entry], "📋 **Media**"),
             )
             return
 
@@ -643,9 +651,10 @@ async def _download_via_aria2c(
     is_audio: bool,
     convert_to_mp3: bool,
     convert_to_mp4: bool,
-    status_state: DownloadStatusState,
+    status_entry: StatusEntry,
     message: SafeMessage,
     short_id: str,
+    start_time: float,
 ) -> DownloadResult:
     """Extracts stream URLs, downloads via aria2c RPC, and runs postprocessing.
 
@@ -668,9 +677,10 @@ async def _download_via_aria2c(
         is_audio: ``True`` when the result should be an audio upload.
         convert_to_mp3: ``True`` to transcode the audio stream to MP3.
         convert_to_mp4: ``True`` to remux the video output to an MP4 container.
-        status_state: Mutable state dict used for progress display.
+        status_entry: Mutable :class:`StatusEntry` dict used for progress display.
         message: Telegram message to update with progress.
         short_id: Session identifier for log context.
+        start_time: Unix timestamp when the download phase started.
 
     Returns:
         Completed :class:`DownloadResult` ready for Telegram upload.
@@ -712,10 +722,11 @@ async def _download_via_aria2c(
     try:
         await _monitor_aria2_downloads(
             gids,
-            status_state,
+            status_entry,
             message,
             format_id,
             short_id,
+            start_time,
         )
     except Exception:
         for gid in gids:
@@ -786,13 +797,18 @@ async def _execute_download(
     file_path: str | None = None
     thumbnail_path: str | None = None
     dl_info: DownloadResult | None = None
-    status_state: DownloadStatusState = {
+    _dl_start: float = time.time()
+    status_entry: StatusEntry = {
+        "id": short_id,
+        "filename": format_id,
         "status": "downloading",
-        "downloaded_bytes": 0.0,
+        "progress_pct": 0.0,
+        "current_bytes": 0.0,
         "total_bytes": 0.0,
-        "total_bytes_estimate": 0.0,
         "speed": 0.0,
         "eta": 0.0,
+        "elapsed": 0.0,
+        "error_msg": "",
     }
 
     try:
@@ -806,9 +822,10 @@ async def _execute_download(
                     is_audio,
                     convert_to_mp3,
                     convert_to_mp4,
-                    status_state,
+                    status_entry,
                     query.message,
                     short_id,
+                    _dl_start,
                 )
             except _AdaptiveStreamError:
                 # HLS/DASH stream detected — aria2c cannot concatenate segments.
@@ -840,10 +857,11 @@ async def _execute_download(
             dl_info = await _monitor_download_progress(
                 download_future,
                 progress_queue,
-                status_state,
+                status_entry,
                 query.message,
                 format_id,
                 short_id,
+                _dl_start,
             )
 
             await query.message.edit_text(
@@ -860,13 +878,54 @@ async def _execute_download(
         await query.message.edit_text("📤 **Uploading...**")
         logger.info("[%s] phase=uploading path=%s", short_id, file_path)
 
-        _now = time.time()
-        state: UploadProgressState = {
-            "last_update": _now,
-            "start_time": _now,
-            "last_bytes": 0,
-            "last_tick": _now,
-        }
+        await query.message.edit_text("📤 **Uploading...**")
+        logger.info("[%s] phase=uploading path=%s", short_id, file_path)
+
+        _up_start: float = time.time()
+        _up_last_edit: float = 0.0
+        _up_last_bytes: int = 0
+        _up_last_tick: float = _up_start
+
+        async def _ytdl_upload_progress(current: int, total: int) -> None:
+            """Updates the status panel during the Telegram upload phase.
+
+            Args:
+                current: Bytes uploaded so far.
+                total: Total file size in bytes.
+
+            Returns:
+                None
+            """
+            nonlocal _up_last_edit, _up_last_bytes, _up_last_tick
+
+            now = time.time()
+            if now - _up_last_edit < STATUS_UPDATE_INTERVAL_SECONDS and current < total:
+                return
+            _up_last_edit = now
+
+            tick_delta = now - _up_last_tick
+            up_elapsed = now - _up_start
+            speed = (
+                (current - _up_last_bytes) / tick_delta
+                if tick_delta > 0
+                else (current / up_elapsed if up_elapsed > 0 else 0.0)
+            )
+            _up_last_bytes = current
+            _up_last_tick = now
+
+            pct = current * 100.0 / total if total > 0 else 0.0
+            eta = (total - current) / speed if speed > 0 and total > current else 0.0
+
+            status_entry["status"] = "uploading"
+            status_entry["progress_pct"] = pct
+            status_entry["current_bytes"] = float(current)
+            status_entry["total_bytes"] = float(total)
+            status_entry["speed"] = speed
+            status_entry["eta"] = eta
+            status_entry["elapsed"] = up_elapsed
+            await query.message.edit_text(
+                build_panel_text([status_entry], "📋 **Media**"),
+            )
 
         # Sanitize title for use in file_name: strip path separators.
         safe_title = dl_info["title"].replace("/", "_").replace("\\", "_")
@@ -893,8 +952,7 @@ async def _execute_download(
                     title=_track_title,  # pyright: ignore[reportArgumentType]
                     thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
                     reply_to_message_id=_cmd_msg_id,  # pyright: ignore[reportArgumentType]
-                    progress=upload_progress,
-                    progress_args=(query.message, state),
+                    progress=_ytdl_upload_progress,
                 )
             except Exception:
                 # Original command message is gone or unreachable — send
@@ -908,8 +966,7 @@ async def _execute_download(
                     performer=_performer,  # pyright: ignore[reportArgumentType]
                     title=_track_title,  # pyright: ignore[reportArgumentType]
                     thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
-                    progress=upload_progress,
-                    progress_args=(query.message, state),
+                    progress=_ytdl_upload_progress,
                 )
         else:
             try:
@@ -926,8 +983,7 @@ async def _execute_download(
                     supports_streaming=True,
                     thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
                     reply_to_message_id=_cmd_msg_id,  # pyright: ignore[reportArgumentType]
-                    progress=upload_progress,
-                    progress_args=(query.message, state),
+                    progress=_ytdl_upload_progress,
                 )
             except Exception:
                 # Original command message is gone or unreachable — send
@@ -942,8 +998,7 @@ async def _execute_download(
                     height=_height if _height is not None else 0,
                     supports_streaming=True,
                     thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
-                    progress=upload_progress,
-                    progress_args=(query.message, state),
+                    progress=_ytdl_upload_progress,
                 )
 
         await query.message.edit_text("✅ **Completed**")

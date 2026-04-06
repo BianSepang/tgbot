@@ -1,25 +1,41 @@
-"""Utilities for tracking upload progress in chat."""
+"""Utilities for tracking progress and rendering unified status panels in chat."""
 
 import logging
 import math
-import time
 from pathlib import Path
 from typing import Literal, TypedDict
 
 import aiofiles.os
 
-from core.message import SafeMessage
 
-UPLOAD_UPDATE_INTERVAL_SECONDS = 5.0
+class StatusEntry(TypedDict):
+    """Generic status tracking entry for the unified progress panel.
 
+    Attributes:
+        id: Short display identifier (GID prefix, upload ID, or session ID).
+        filename: Display filename (truncated in the rendered panel if long).
+        status: Current phase — ``"pending"`` | ``"downloading"`` |
+            ``"uploading"`` | ``"processing"`` | ``"complete"`` |
+            ``"error"`` | ``"cancelled"``.
+        progress_pct: Completion percentage from 0.0 to 100.0.
+        current_bytes: Bytes transferred so far.
+        total_bytes: Total expected bytes (0 when unknown).
+        speed: Transfer rate in bytes per second.
+        eta: Estimated seconds remaining (0 when unknown).
+        elapsed: Seconds elapsed since the operation started.
+        error_msg: Human-readable error description (empty when no error).
+    """
 
-class UploadProgressState(TypedDict):
-    """Stores mutable upload progress metadata."""
-
-    last_update: float
-    start_time: float
-    last_bytes: int
-    last_tick: float
+    id: str
+    filename: str
+    status: str
+    progress_pct: float
+    current_bytes: float
+    total_bytes: float
+    speed: float
+    eta: float
+    elapsed: float
+    error_msg: str
 
 
 def build_progress_bar(
@@ -38,79 +54,11 @@ def build_progress_bar(
         empty_char: Character used for empty slots. Defaults to ``"○"``.
 
     Returns:
-        A progress bar string like ``[####------]``.
+        A progress bar string like ``[●●●○○○○○○○]``.
     """
     clamped = max(0.0, min(100.0, percentage))
     filled = round((clamped / 100.0) * width)
     return f"[{filled_char * filled}{empty_char * (width - filled)}]"
-
-
-async def upload_progress(
-    current: int,
-    total: int,
-    status_msg: SafeMessage,
-    state: UploadProgressState,
-) -> None:
-    """Updates message text with upload progress, speed, ETA, and elapsed time.
-
-    Mutates *state* to track byte deltas and timing between ticks for
-    instantaneous speed calculation.
-
-    Args:
-        current: Uploaded bytes so far.
-        total: Total bytes expected for upload.
-        status_msg: Message to update with progress details.
-        state: Mutable state used for rate-limiting edits and tracking
-            transfer metrics.
-
-    Returns:
-        None
-    """
-    now = time.time()
-    if now - state["last_update"] > UPLOAD_UPDATE_INTERVAL_SECONDS or current == total:
-        state["last_update"] = now
-
-        percentage = current * 100 / total if total else 0
-        progress_bar = build_progress_bar(percentage)
-        elapsed = now - state["start_time"]
-
-        # Speed calculation: prefer delta-based, fall back to average.
-        tick_delta = now - state["last_tick"]
-        if tick_delta > 0:
-            speed = (current - state["last_bytes"]) / tick_delta
-        elif elapsed > 0:
-            speed = current / elapsed
-        else:
-            speed = 0.0
-        state["last_bytes"] = current
-        state["last_tick"] = now
-
-        remaining = total - current
-        eta = remaining / speed if speed > 0 else 0.0
-
-        lines = [
-            "📤 **Uploading...**",
-            "",
-            f"{progress_bar} **{percentage:.1f}%**",
-            f"**Size:** {format_size(current)} / {format_size(total)}",
-            f"**Speed:** {format_size(speed)}/s",
-            f"**ETA:** {format_duration(eta, style='compact')}",
-            f"**Elapsed:** {format_duration(elapsed, style='compact')}",
-        ]
-        text = "\n".join(lines)
-
-        await status_msg.edit_text(text)
-
-
-class DownloadStatusState(TypedDict):
-    """Mutable status state used to render yt-dlp download progress updates."""
-
-    status: str
-    downloaded_bytes: float
-    total_bytes: float
-    total_bytes_estimate: float
-    speed: float
-    eta: float
 
 
 def format_size(value: float) -> str:
@@ -138,7 +86,7 @@ def format_duration(
     *,
     style: Literal["compact", "verbose"] = "verbose",
 ) -> str:
-    """Formats a duration as either a compact clock or verbose word string.
+    """Formats a duration as either a compact clock or a verbose word string.
 
     Args:
         seconds: Duration in seconds, or ``None`` for unknown durations.
@@ -148,8 +96,7 @@ def format_duration(
 
     Returns:
         Formatted duration string.  Fallback is ``"--:--"`` for compact
-        style and ``"Unknown"`` for verbose style when the input is
-        invalid.
+        style and ``"Unknown"`` for verbose style when the input is invalid.
     """
     if not isinstance(seconds, (int, float)) or seconds < 0:
         return "--:--" if style == "compact" else "Unknown"
@@ -180,45 +127,91 @@ def format_duration(
     return " ".join(parts)
 
 
-def build_download_status_text(
-    format_id: str,
-    state: DownloadStatusState,
-) -> str:
-    """Renders Telegram Markdown text for the current yt-dlp download phase.
+def build_panel_text(entries: list[StatusEntry], header: str) -> str:
+    """Renders a consolidated multi-entry status panel as Telegram Markdown.
+
+    Each entry block shows an index number, a truncated filename, a short ID,
+    a status icon with label, and — where applicable — a progress bar,
+    transferred size, speed, ETA, and elapsed time.
 
     Args:
-        format_id: Selected yt-dlp format id.
-        state: Current download progress state.
+        entries: List of status entries to render.  May be empty.
+        header: Panel title displayed as the first line, e.g.
+            ``"📋 **Downloads**"``.
 
     Returns:
-        Markdown text suitable for status message updates.
+        Markdown text suitable for editing into a Telegram status message.
     """
-    downloaded = state.get("downloaded_bytes", 0.0)
-    total = state.get("total_bytes") or state.get("total_bytes_estimate") or 0.0
-    percentage = (downloaded * 100.0 / total) if total > 0 else 0.0
-    progress_bar = build_progress_bar(percentage)
-    speed = state.get("speed", 0.0)
-    eta = state.get("eta", 0.0)
+    if not entries:
+        return f"{header} — nothing to show."
 
-    lines = [
-        "\u23f3 **Downloading...**",
-        f"**Format:** `{format_id}`",
-        "",
-        f"{progress_bar} **{percentage:.1f}%**",
-    ]
+    blocks: list[str] = [header]
+    for idx, entry in enumerate(entries, start=1):
+        status = entry["status"]
+        raw_name = entry["filename"] or "unknown"
+        display_name = (raw_name[:40] + "…") if len(raw_name) > 40 else raw_name
+        short_id = entry["id"]
+        elapsed = entry["elapsed"]
 
-    if total > 0:
-        lines.append(f"**Size:** {format_size(downloaded)} / {format_size(total)}")
-    else:
-        lines.append(f"**Downloaded:** {format_size(downloaded)}")
+        match status:
+            case "pending":
+                blocks.append(f"{idx}. `{display_name}`\n   **ID:** `{short_id}` | ⏳ Queued")
 
-    if speed > 0:
-        lines.append(f"**Speed:** {format_size(speed)}/s")
+            case "downloading" | "uploading":
+                icon = "⬇️" if status == "downloading" else "⬆️"
+                label = "Downloading" if status == "downloading" else "Uploading"
+                pct = entry["progress_pct"]
+                bar = build_progress_bar(pct)
+                total = entry["total_bytes"]
+                current = entry["current_bytes"]
+                speed = entry["speed"]
+                eta = entry["eta"]
 
-    if eta > 0:
-        lines.append(f"**ETA:** {int(eta)}s")
+                if total > 0:
+                    size_line = f"   **Size:** {format_size(current)} / {format_size(total)}"
+                else:
+                    size_line = f"   **Transferred:** {format_size(current)}"
+                if speed > 0:
+                    size_line += f" | **Speed:** {format_size(speed)}/s"
 
-    return "\n".join(lines)
+                eta_text = format_duration(eta, style="compact") if eta > 0 else "--:--"
+                elapsed_text = format_duration(elapsed, style="compact") if elapsed > 0 else "--:--"
+                blocks.append(
+                    f"{idx}. `{display_name}`\n"
+                    f"   **ID:** `{short_id}` | {icon} {label}\n"
+                    f"   {bar} **{pct:.1f}%**\n"
+                    f"{size_line}\n"
+                    f"   **ETA:** {eta_text} | **Elapsed:** {elapsed_text}"
+                )
+
+            case "processing":
+                elapsed_text = format_duration(elapsed, style="compact") if elapsed > 0 else "--:--"
+                blocks.append(
+                    f"{idx}. `{display_name}`\n"
+                    f"   **ID:** `{short_id}` | ⚙️ Processing… | **Elapsed:** {elapsed_text}"
+                )
+
+            case "complete":
+                total = entry["total_bytes"]
+                elapsed_text = format_duration(elapsed, style="compact") if elapsed > 0 else "--:--"
+                size_text = f" | **Size:** {format_size(total)}" if total > 0 else ""
+                blocks.append(
+                    f"{idx}. `{display_name}`\n"
+                    f"   **ID:** `{short_id}` | ✅ Complete"
+                    f"{size_text} | **Elapsed:** {elapsed_text}"
+                )
+
+            case "error":
+                err = entry["error_msg"] or "unknown error"
+                blocks.append(f"{idx}. `{display_name}`\n   **ID:** `{short_id}` | ❌ {err}")
+
+            case "cancelled":
+                blocks.append(f"{idx}. `{display_name}`\n   **ID:** `{short_id}` | 🚫 Cancelled")
+
+            case _:
+                blocks.append(f"{idx}. `{display_name}`\n   **ID:** `{short_id}` | {status}")
+
+    return "\n\n".join(blocks)
 
 
 async def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:

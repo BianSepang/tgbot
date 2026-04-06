@@ -4,12 +4,13 @@ import asyncio
 import logging
 import os
 import shutil
-import time
+import urllib.parse
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict, cast
 
+import aiofiles.os
 import aiohttp
 
 from core.message import SafeMessage
@@ -407,7 +408,6 @@ async def health_check() -> bool:
 type EntryStatus = Literal[
     "pending",
     "downloading",
-    "uploading",
     "complete",
     "error",
     "cancelled",
@@ -429,11 +429,54 @@ class DownloadEntry(TypedDict):
     started_at: float
     total_bytes: float
     downloaded_bytes: float
-    upload_pct: float
-    upload_speed: float
-    upload_elapsed: float
-    upload_eta: float
-    upload_current_bytes: float
+
+
+def filename_from_aria2(status: Aria2Status) -> str:
+    """Extracts the download filename from an aria2c status response.
+
+    Falls back to parsing the first URI when no local path is available yet.
+
+    Args:
+        status: ``Aria2Status`` dict returned by ``tell_status``.
+
+    Returns:
+        A human-readable filename string, or ``"download"`` as a fallback.
+    """
+    files = status.get("files")
+    if isinstance(files, list) and files:
+        first = files[0]
+        if isinstance(first, dict):
+            path = first.get("path")
+            if isinstance(path, str) and path:
+                return os.path.basename(path)
+            uris = first.get("uris")
+            if isinstance(uris, list) and uris:
+                uri_entry = uris[0]
+                if isinstance(uri_entry, dict):
+                    uri = uri_entry.get("uri")
+                    if isinstance(uri, str):
+                        parsed = urllib.parse.urlparse(uri)
+                        return os.path.basename(parsed.path) or "download"
+    return "download"
+
+
+async def filepath_from_aria2(status: Aria2Status) -> str | None:
+    """Extracts and validates the absolute file path from an aria2c status response.
+
+    Args:
+        status: ``Aria2Status`` dict returned by ``tell_status``.
+
+    Returns:
+        Absolute file path string if the file exists on disk, or ``None``.
+    """
+    files = status.get("files")
+    if isinstance(files, list) and files:
+        first = files[0]
+        if isinstance(first, dict):
+            path = first.get("path")
+            if isinstance(path, str) and path and await aiofiles.os.path.exists(path):
+                return path
+    return None
 
 
 @dataclass
@@ -462,167 +505,3 @@ def get_chat_state(chat_id: int) -> ChatDownloadState:
     if chat_id not in _chat_states:
         _chat_states[chat_id] = ChatDownloadState()
     return _chat_states[chat_id]
-
-
-def _format_eta(speed: float, remaining: float) -> str:
-    """Estimates time remaining and formats it as a human-readable string.
-
-    Args:
-        speed: Current download speed in bytes per second.
-        remaining: Remaining bytes to download.
-
-    Returns:
-        Human-readable ETA string, e.g. ``"~25s"`` or ``"~2m 30s"``.
-    """
-    if speed <= 0 or remaining <= 0:
-        return "unknown"
-    eta_secs = int(remaining / speed)
-    if eta_secs < 60:
-        return f"~{eta_secs}s"
-    if eta_secs < 3600:
-        mins, secs = divmod(eta_secs, 60)
-        return f"~{mins}m {secs}s"
-    hours, remainder = divmod(eta_secs, 3600)
-    mins = remainder // 60
-    return f"~{hours}h {mins}m"
-
-
-def _format_elapsed(started_at: float) -> str:
-    """Formats elapsed wall-clock time since a download started.
-
-    Args:
-        started_at: ``time.time()`` timestamp when the download began.
-
-    Returns:
-        Human-readable elapsed string, or ``"—"`` if not started.
-    """
-    if started_at <= 0:
-        return "—"
-    elapsed = int(time.time() - started_at)
-    if elapsed < 0:
-        return "—"
-    if elapsed < 60:
-        return f"~{elapsed}s"
-    if elapsed < 3600:
-        mins, secs = divmod(elapsed, 60)
-        return f"~{mins}m {secs}s"
-    hours, remainder = divmod(elapsed, 3600)
-    mins = remainder // 60
-    return f"~{hours}h {mins}m"
-
-
-def build_status_text(state: ChatDownloadState) -> str:
-    """Renders a detailed multi-line block per download in a chat.
-
-    Each entry shows GID, status, progress bar, size, speed, ETA, and
-    elapsed time where applicable.
-
-    Args:
-        state: Chat download state containing entries to render.
-
-    Returns:
-        Markdown text suitable for a Telegram status message.
-    """
-    from utils.download_upload import build_progress_bar, format_size
-
-    if not state.entries:
-        return "📋 **Downloads** — no active downloads."
-
-    blocks: list[str] = ["📋 **Downloads**"]
-    for idx, entry in enumerate(state.entries.values(), start=1):
-        status = entry["status"]
-        filename = entry["filename"] or "unknown"
-        display_name = filename[:40] + "…" if len(filename) > 40 else filename
-        gid_short = entry["gid"][:8]
-
-        match status:
-            case "pending":
-                blocks.append(
-                    f"{idx}. `{display_name}`\n   **GID:** `{gid_short}` | **Status:** ⏳ Queued"
-                )
-            case "downloading":
-                pct = entry["progress_pct"]
-                bar = build_progress_bar(pct)
-                total = entry["total_bytes"]
-                downloaded = entry["downloaded_bytes"]
-                speed = entry["speed"]
-                remaining = total - downloaded if total > 0 else 0.0
-                eta_text = _format_eta(speed, remaining)
-                elapsed_text = _format_elapsed(entry["started_at"])
-
-                size_line = (
-                    f"   **Size:** {format_size(downloaded)} / {format_size(total)}"
-                    if total > 0
-                    else f"   **Downloaded:** {format_size(downloaded)}"
-                )
-                speed_text = f" | **Speed:** {format_size(speed)}/s" if speed > 0 else ""
-
-                blocks.append(
-                    f"{idx}. `{display_name}`\n"
-                    f"   **GID:** `{gid_short}` | **Status:** Downloading\n"
-                    f"   {bar} **{pct:.1f}%**\n"
-                    f"{size_line}{speed_text}\n"
-                    f"   **ETA:** {eta_text} | **Elapsed:** {elapsed_text}"
-                )
-            case "uploading":
-                up_pct = entry["upload_pct"]
-                up_speed = entry["upload_speed"]
-                if up_pct > 0.0 or up_speed > 0.0:
-                    bar = build_progress_bar(up_pct)
-                    total = entry["total_bytes"]
-                    uploaded = entry["upload_current_bytes"]
-                    remaining = total - uploaded if total > 0 else 0.0
-                    eta_text = _format_eta(up_speed, remaining)
-                    up_elapsed = entry["upload_elapsed"]
-                    if up_elapsed > 0:
-                        el_int = int(up_elapsed)
-                        if el_int < 60:
-                            el_text = f"~{el_int}s"
-                        elif el_int < 3600:
-                            m, s = divmod(el_int, 60)
-                            el_text = f"~{m}m {s}s"
-                        else:
-                            h, rem = divmod(el_int, 3600)
-                            m = rem // 60
-                            el_text = f"~{h}h {m}m"
-                    else:
-                        el_text = "—"
-
-                    size_line = (
-                        f"   **Size:** {format_size(uploaded)} / {format_size(total)}"
-                        if total > 0
-                        else f"   **Uploaded:** {format_size(uploaded)}"
-                    )
-                    speed_text = f" | **Speed:** {format_size(up_speed)}/s" if up_speed > 0 else ""
-
-                    blocks.append(
-                        f"{idx}. `{display_name}`\n"
-                        f"   **GID:** `{gid_short}`"
-                        f" | **Status:** 📤 Uploading\n"
-                        f"   {bar} **{up_pct:.1f}%**\n"
-                        f"{size_line}{speed_text}\n"
-                        f"   **ETA:** {eta_text}"
-                        f" | **Elapsed:** {el_text}"
-                    )
-                else:
-                    blocks.append(
-                        f"{idx}. `{display_name}`\n"
-                        f"   **GID:** `{gid_short}`"
-                        f" | **Status:** 📤 Uploading…"
-                    )
-            case "complete":
-                total = entry["total_bytes"]
-                elapsed_text = _format_elapsed(entry["started_at"])
-                size_text = f" | **Size:** {format_size(total)}" if total > 0 else ""
-                blocks.append(
-                    f"{idx}. `{display_name}`\n"
-                    f"   **GID:** `{gid_short}` | **Status:** ✅ Complete"
-                    f"{size_text} | **Elapsed:** {elapsed_text}"
-                )
-            case "error":
-                err = entry["error_msg"] or "unknown error"
-                blocks.append(f"{idx}. `{display_name}`\n   **GID:** `{gid_short}` | ❌ {err}")
-            case "cancelled":
-                blocks.append(f"{idx}. `{display_name}`\n   **GID:** `{gid_short}` | 🚫 Cancelled")
-
-    return "\n\n".join(blocks)

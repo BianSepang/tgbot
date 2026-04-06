@@ -16,6 +16,7 @@ class BotConfig(TypedDict, total=False):
     api_hash: str
     bot_token: str
     admins: list[int]
+    upload_mode: str
 
 
 class YtdlConfig(TypedDict, total=False):
@@ -49,6 +50,7 @@ API_ID: int | None = BOT_CONFIG_TYPED.get("api_id")
 API_HASH: str | None = BOT_CONFIG_TYPED.get("api_hash")
 BOT_TOKEN: str | None = BOT_CONFIG_TYPED.get("bot_token")
 ADMIN_IDS: list[int] = list(BOT_CONFIG_TYPED.get("admins", []))
+UPLOAD_MODE: str = BOT_CONFIG_TYPED.get("upload_mode", "document")
 
 if not all([API_ID, API_HASH, BOT_TOKEN]):
     logger.error("API_ID, API_HASH, or BOT_TOKEN is missing in config.toml.")

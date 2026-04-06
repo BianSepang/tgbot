@@ -13,11 +13,11 @@ from core.config import ADMIN_IDS
 from core.handler import command
 from core.message import SafeMessage
 from utils.aria2_client import (
-    Aria2Status,
     ChatDownloadState,
     DownloadEntry,
     add_uri,
-    build_status_text,
+    filename_from_aria2,
+    filepath_from_aria2,
     get_chat_state,
     health_check,
     is_available,
@@ -25,6 +25,8 @@ from utils.aria2_client import (
     tell_status,
 )
 from utils.download_upload import (
+    StatusEntry,
+    build_panel_text,
     cleanup_file,
 )
 from utils.ytdl_utils import validate_url
@@ -33,57 +35,38 @@ logger = logging.getLogger(__name__)
 
 STATUS_POLL_INTERVAL_SECONDS: float = 3.0
 STATUS_EDIT_INTERVAL_SECONDS: float = 5.0
+_PANEL_HEADER: str = "📋 **Downloads**"
 
 os.makedirs("downloads", exist_ok=True)
 
 
-def _filename_from_aria2(status: Aria2Status) -> str:
-    """Extracts the download filename from an aria2c status response.
-
-    Falls back to parsing the first URI when no local path is available yet.
+def _entry_to_status(entry: DownloadEntry) -> StatusEntry:
+    """Converts a ``DownloadEntry`` to a generic ``StatusEntry`` for panel rendering.
 
     Args:
-        status: ``Aria2Status`` dict returned by ``tell_status``.
+        entry: aria2c download entry containing current progress data.
 
     Returns:
-        A human-readable filename string.
+        A ``StatusEntry`` populated from the download entry fields.
     """
-    files = status.get("files")
-    if isinstance(files, list) and files:
-        first = files[0]
-        if isinstance(first, dict):
-            path = first.get("path")
-            if isinstance(path, str) and path:
-                return os.path.basename(path)
-            # File not allocated yet — try the URI.
-            uris = first.get("uris")
-            if isinstance(uris, list) and uris:
-                uri_entry = uris[0]
-                if isinstance(uri_entry, dict):
-                    uri = uri_entry.get("uri")
-                    if isinstance(uri, str):
-                        parsed = urllib.parse.urlparse(uri)
-                        return os.path.basename(parsed.path) or "download"
-    return "download"
-
-
-async def _filepath_from_aria2(status: Aria2Status) -> str | None:
-    """Extracts the absolute file path from an aria2c status response.
-
-    Args:
-        status: ``Aria2Status`` dict returned by ``tell_status``.
-
-    Returns:
-        Absolute file path string, or ``None`` when unavailable.
-    """
-    files = status.get("files")
-    if isinstance(files, list) and files:
-        first = files[0]
-        if isinstance(first, dict):
-            path = first.get("path")
-            if isinstance(path, str) and path and await aiofiles.os.path.exists(path):
-                return path
-    return None
+    started = entry["started_at"]
+    elapsed = time.time() - started if started > 0 else 0.0
+    total = entry["total_bytes"]
+    downloaded = entry["downloaded_bytes"]
+    speed = entry["speed"]
+    eta = (total - downloaded) / speed if speed > 0 and total > downloaded else 0.0
+    return StatusEntry(
+        id=entry["gid"][:8],
+        filename=entry["filename"],
+        status=entry["status"],
+        progress_pct=entry["progress_pct"],
+        current_bytes=downloaded,
+        total_bytes=total,
+        speed=speed,
+        eta=eta,
+        elapsed=elapsed,
+        error_msg=entry["error_msg"],
+    )
 
 
 async def _refresh_status_message(
@@ -96,6 +79,8 @@ async def _refresh_status_message(
 
     Rate-limits edits to one every ``STATUS_EDIT_INTERVAL_SECONDS``.
     Creates a new status message when the previous one is missing.
+
+    Must be called while ``state.lock`` is held by the caller.
 
     Args:
         client: Active bot client.
@@ -112,7 +97,8 @@ async def _refresh_status_message(
     if now - state.last_edit < STATUS_EDIT_INTERVAL_SECONDS:
         return
 
-    text = build_status_text(state)
+    entries = [_entry_to_status(e) for e in state.entries.values()]
+    text = build_panel_text(entries, _PANEL_HEADER)
     if state.status_message is not None:
         await state.status_message.edit_text(text)
     else:
@@ -133,8 +119,9 @@ async def _monitor_download(
 ) -> None:
     """Polls aria2c for a single download and drives its lifecycle.
 
-    Updates the ``DownloadEntry`` in the chat state, refreshes the
-    consolidated status message, and uploads the completed file to Telegram.
+    Updates the ``DownloadEntry`` in the chat state and refreshes the
+    consolidated status panel.  On completion the downloaded file is left in
+    ``downloads/`` and the user is notified of its local path.
 
     Args:
         client: Active bot client.
@@ -146,6 +133,8 @@ async def _monitor_download(
     """
     state = get_chat_state(chat_id)
     file_path: str | None = None
+    aria2_status: str = ""
+    _download_succeeded: bool = False
 
     try:
         while True:
@@ -164,7 +153,7 @@ async def _monitor_download(
                     return  # Removed externally (e.g. /cancel).
 
                 # Update filename once aria2c allocates the file.
-                new_name = _filename_from_aria2(status)
+                new_name = filename_from_aria2(status)
                 if new_name and new_name != "download":
                     entry["filename"] = new_name
 
@@ -186,7 +175,7 @@ async def _monitor_download(
                     case "paused":
                         entry["status"] = "downloading"
                     case "complete":
-                        entry["status"] = "uploading"
+                        entry["status"] = "complete"
                     case "error":
                         err_msg = (
                             str(status.get("errorMessage", ""))
@@ -207,112 +196,48 @@ async def _monitor_download(
 
         # --- Post-download handling ---
         async with state.lock:
-            entry = state.entries.get(gid)
-            if entry is None:
+            if state.entries.get(gid) is None:
                 return
 
         if aria2_status == "complete":
-            file_path = await _filepath_from_aria2(status)
+            file_path = await filepath_from_aria2(status)
             if file_path and await aiofiles.os.path.exists(file_path):
-                async with state.lock:
-                    if gid in state.entries:
-                        state.entries[gid]["status"] = "uploading"
-                    await _refresh_status_message(client, chat_id, state)
-
-                _upload_start = time.time()
-                _upload_tracker = {"last_bytes": 0, "last_tick": _upload_start}
-
-                async def _on_upload_progress(
-                    current: int,
-                    total: int,
-                ) -> None:
-                    now = time.time()
-                    tick_delta = now - _upload_tracker["last_tick"]
-                    if tick_delta > 0:
-                        speed = (current - _upload_tracker["last_bytes"]) / tick_delta
-                    else:
-                        speed = 0.0
-
-                    # Force immediate refresh on the first real tick.
-                    first_tick = _upload_tracker["last_bytes"] == 0 and current > 0
-
-                    _upload_tracker["last_bytes"] = current
-                    _upload_tracker["last_tick"] = now
-
-                    elapsed = now - _upload_start
-                    pct = (current * 100.0 / total) if total > 0 else 0.0
-                    remaining = total - current
-                    eta = remaining / speed if speed > 0 else 0.0
-
-                    async with state.lock:
-                        entry = state.entries.get(gid)
-                        if entry is None:
-                            return
-                        entry["upload_pct"] = pct
-                        entry["upload_speed"] = speed
-                        entry["upload_elapsed"] = elapsed
-                        entry["upload_eta"] = eta
-                        entry["upload_current_bytes"] = float(current)
-                        if first_tick:
-                            state.last_edit = 0.0
-                        await _refresh_status_message(
-                            client,
-                            chat_id,
-                            state,
-                        )
-
-                safe_name = os.path.basename(file_path).replace("/", "_")
-
-                # Read the originating command message ID before the upload
-                # so we can reply to it once the file is sent.
+                _download_succeeded = True
                 _cmd_msg_id: int | None = None
+
                 async with state.lock:
+                    state.last_edit = 0.0  # Force immediate final render.
+                    await _refresh_status_message(client, chat_id, state)
                     _cmd_entry = state.entries.get(gid)
                     if _cmd_entry is not None:
                         _cmd_msg_id = _cmd_entry["command_message_id"]
 
+                rel_path = os.path.relpath(file_path)
                 try:
-                    await client.send_document(
-                        chat_id=chat_id,
-                        document=file_path,
-                        file_name=safe_name,
-                        caption=f"📥 **{safe_name}**",
+                    await client.send_message(
+                        chat_id,
+                        f"✅ **Downloaded:** `{rel_path}`",
                         reply_to_message_id=_cmd_msg_id,  # pyright: ignore[reportArgumentType]
-                        progress=_on_upload_progress,
                     )
                 except Exception:
-                    # Original command message is gone or unreachable — send
-                    # the file as a plain (non-reply) message.
-                    await client.send_document(
-                        chat_id=chat_id,
-                        document=file_path,
-                        file_name=safe_name,
-                        caption=f"📥 **{safe_name}**",
-                        progress=_on_upload_progress,
+                    await client.send_message(
+                        chat_id,
+                        f"✅ **Downloaded:** `{rel_path}`",
                     )
-
-                async with state.lock:
-                    if gid in state.entries:
-                        state.entries[gid]["status"] = "complete"
-                    await _refresh_status_message(client, chat_id, state)
             else:
                 async with state.lock:
                     if gid in state.entries:
                         state.entries[gid]["status"] = "error"
                         state.entries[gid]["error_msg"] = "File not found after download"
+                    state.last_edit = 0.0
                     await _refresh_status_message(client, chat_id, state)
 
     except asyncio.CancelledError:
-        _was_uploading: bool = False
         async with state.lock:
             if gid in state.entries:
-                _was_uploading = state.entries[gid].get("status") == "uploading"
                 state.entries[gid]["status"] = "cancelled"
             await _refresh_status_message(client, chat_id, state)
-        # Only attempt aria2c cleanup for downloads that were still active.
-        # During the uploading phase the GID is already complete in aria2c;
-        # calling remove_download would return HTTP 400.
-        if not _was_uploading:
+        if not _download_succeeded:
             try:
                 await remove_download(gid)
             except Exception:
@@ -327,20 +252,19 @@ async def _monitor_download(
             await _refresh_status_message(client, chat_id, state)
 
     finally:
-        # Resolve file path from aria2c if not already known, so partial
-        # downloads are cleaned up even on cancellation.
-        if file_path is None:
-            try:
-                final_status = await tell_status(gid)
-                file_path = await _filepath_from_aria2(final_status)
-            except Exception:
-                pass
+        # Preserve successfully downloaded files so the user can /upload them.
+        # Only cleanup partial downloads from error or cancellation.
+        if not _download_succeeded:
+            if file_path is None:
+                try:
+                    final_status = await tell_status(gid)
+                    file_path = await filepath_from_aria2(final_status)
+                except Exception:
+                    pass
+            if file_path and await aiofiles.os.path.exists(file_path):
+                await cleanup_file(file_path, logger)
 
-        # Cleanup downloaded file.
-        if file_path and await aiofiles.os.path.exists(file_path):
-            await cleanup_file(file_path, logger)
-
-        # Remove finished entry and task handle; if last, finalize the status message.
+        # Remove finished entry and task handle; if last, finalize the panel.
         final_msg: SafeMessage | None = None
         async with state.lock:
             state.entries.pop(gid, None)
@@ -353,7 +277,7 @@ async def _monitor_download(
                 final_msg = state.status_message
                 state.status_message = None
                 await final_msg.edit_text(
-                    "📋 **Downloads** — all downloads finished.",
+                    f"{_PANEL_HEADER} — all downloads finished.",
                 )
 
         if final_msg is not None:
@@ -369,13 +293,20 @@ async def _monitor_download(
 @command(
     "download",
     category="Media",
-    description="Download a file via aria2c. Use /download <url>",
+    description=(
+        "Download a file via aria2c to the local downloads/ folder. "
+        "Use /upload to send it to Telegram or Google Drive afterwards."
+    ),
     plugin="download",
     usage="<url>",
     aliases=["dl"],
 )
 async def download_command(client: Client, message: SafeMessage) -> None:
     """Starts an aria2c download for the given URL.
+
+    The file is saved to ``downloads/`` and its local path is sent as a
+    reply on completion.  Use ``/upload`` to forward the file to Telegram
+    or Google Drive afterwards.
 
     Args:
         client: Active bot client.
@@ -441,19 +372,13 @@ async def download_command(client: Client, message: SafeMessage) -> None:
         "started_at": 0.0,
         "total_bytes": 0.0,
         "downloaded_bytes": 0.0,
-        "upload_pct": 0.0,
-        "upload_speed": 0.0,
-        "upload_elapsed": 0.0,
-        "upload_eta": 0.0,
-        "upload_current_bytes": 0.0,
     }
 
     state = get_chat_state(chat_id)
     async with state.lock:
         state.entries[gid] = entry
         # Delete the existing status message so the new one becomes a reply
-        # to the /download command, keeping the status anchored to the
-        # request that triggered it.
+        # to the /download command, keeping the status anchored to the request.
         if state.status_message is not None:
             try:
                 await state.status_message.delete()
@@ -501,16 +426,16 @@ async def _reap_task(task: asyncio.Task[None]) -> None:
 @command(
     "cancel",
     category="Media",
-    description="Cancel an active download. Use /cancel <gid> or /cancel all",
+    description="Cancel an active download or upload. Use /cancel <id> or /cancel all",
     plugin="download",
-    usage="<gid|all>",
+    usage="<id|all>",
 )
 async def cancel_command(client: Client, message: SafeMessage) -> None:
-    """Cancels one or all active aria2c downloads.
+    """Cancels one or all active aria2c downloads or /upload operations.
 
-    Accepts a full or partial GID (prefix match against active entries) or
-    the keyword ``all`` to cancel every download the user owns.  Admins may
-    cancel any download.
+    Accepts a full or partial GID / upload ID (prefix match) or the keyword
+    ``all`` to cancel every download the user owns.  Admins may cancel any
+    download.
 
     Args:
         client: Active bot client.
@@ -527,8 +452,8 @@ async def cancel_command(client: Client, message: SafeMessage) -> None:
 
     if len(message.command) < 2:
         await message.reply_text(
-            "**Usage:** `/cancel <gid>` or `/cancel all`\n\n"
-            "The GID is shown in the download status message.",
+            "**Usage:** `/cancel <id>` or `/cancel all`\n\n"
+            "The ID is shown in the download or upload status message.",
         )
         return
 
@@ -566,23 +491,23 @@ async def cancel_command(client: Client, message: SafeMessage) -> None:
             if entry["user_id"] != user_id and not is_admin:
                 await message.reply_text("❌ You can only cancel your own downloads.")
                 return
-            entry_status: str = entry["status"]
+            entry_status = entry["status"]
 
     if matches:
-        # 1. Cancel via aria2c RPC — only needed while the download is still
-        #    active. During the uploading phase aria2c already considers the
-        #    GID complete and returns HTTP 400 on remove/forceRemove.
-        if entry_status != "uploading":
+        # Only call remove_download while aria2c is still processing the GID.
+        # Once the download is complete, the GID is finalised and RPC removal
+        # would return an error.
+        if entry_status != "complete":
             try:
                 await remove_download(full_gid_dl)
             except Exception as exc:
                 await message.reply_text(f"❌ **Failed to cancel download:**\n`{exc}`")
                 return
 
-        # 2. Reply immediately — user sees confirmation without waiting for cleanup.
+        # Reply immediately — user sees confirmation without waiting for cleanup.
         await message.reply_text(f"🚫 Download `{full_gid_dl[:8]}` cancelled.")
 
-        # 3. Fire-and-forget task teardown so the monitor's finally block still runs.
+        # Fire-and-forget task teardown so the monitor's finally block still runs.
         dl_task = state.tasks.get(full_gid_dl)
         if dl_task is not None and not dl_task.done():
             dl_task.cancel()
@@ -652,7 +577,7 @@ async def _cancel_all(
         await message.reply_text("ℹ️ No active downloads to cancel.")
         return
 
-    # 1. Cancel all GIDs via aria2c RPC concurrently.
+    # Cancel all GIDs via aria2c RPC concurrently.
     rpc_results = await asyncio.gather(
         *[remove_download(gid) for gid in targets],
         return_exceptions=True,
@@ -670,10 +595,10 @@ async def _cancel_all(
         await message.reply_text(f"❌ **Failed to cancel all downloads:**\n`{errors}`")
         return
 
-    # 2. Reply immediately with the count of successfully cancelled downloads.
+    # Reply immediately with the count of successfully cancelled downloads.
     await message.reply_text(f"🚫 Cancelled {len(cancelled_gids)} download(s).")
 
-    # 3. Fire-and-forget task teardown for GIDs with a live monitor task.
+    # Fire-and-forget task teardown for GIDs with a live monitor task.
     live_tasks: list[asyncio.Task[None]] = []
     no_task_gids: list[str] = []
     for gid in cancelled_gids:
