@@ -1,0 +1,45 @@
+# ============================================================
+#  config.sample.toml — copy this file to config.toml and
+#  fill in the values before starting the bot.
+#
+#  Values marked [REQUIRED] must be set or the bot will exit.
+#  Values marked [OPTIONAL] have defaults shown in the comment.
+# ============================================================
+
+[bot]
+# [REQUIRED] Telegram API ID — obtain from https://my.telegram.org
+api_id = 0
+
+# [REQUIRED] Telegram API hash — obtain from https://my.telegram.org
+api_hash = "your-api-hash-here"
+
+# [REQUIRED] Bot token issued by @BotFather on Telegram
+bot_token = "0000000000:your-bot-token-here"
+
+# [OPTIONAL] Telegram user IDs that may use admin commands such as
+# /restart and /shutdown. Defaults to an empty list (no admins).
+admins = [123456789]
+
+# [OPTIONAL] Controls how downloaded files are sent back to the user.
+#   "document" — always send as a raw file attachment (default)
+#   "smart"    — auto-detect media type (photo, video, audio, etc.)
+upload_mode = "document"
+
+
+[ytdl]
+# [OPTIONAL] Path to a Netscape-format cookies.txt file forwarded to
+# yt-dlp. Useful for age-restricted or login-gated content.
+# Defaults to "cookies.txt" in the working directory when omitted.
+cookies_file = "cookies.txt"
+
+
+[gdrive]
+# [OPTIONAL] Path to a Google service account JSON key file used for
+# Google Drive uploads. Generate one in Google Cloud Console and share
+# your target Drive folder with the service account e-mail address.
+service_account_file = "service_account.json"
+
+# [OPTIONAL] Google Drive folder ID to upload files into.
+# Copy the ID from the folder's URL:
+#   https://drive.google.com/drive/folders/<folder-id>
+folder_id = "your-google-drive-folder-id-here"
