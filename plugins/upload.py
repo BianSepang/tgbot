@@ -147,10 +147,11 @@ async def cancel_upload(chat_id: int, upload_id: str) -> bool:
 async def upload_command(client: Client, message: SafeMessage) -> None:
     """Dispatches a /upload request to a tracked asyncio Task.
 
-    Parses ``-gd`` / ``-tg`` destination flags from any position in the
-    argument list (flexible flag handling), generates a short upload ID,
-    spawns ``_run_upload`` as a cancellable task, and registers it in
-    ``_active_uploads`` so the user can stop it with ``/cancel``.
+    Reads destination flags via ``message.flags`` (``"gd"`` → Google Drive,
+    default → Telegram) and non-flag arguments via ``message.args``, generates
+    a short upload ID, spawns ``_run_upload`` as a cancellable task, and
+    registers it in ``_active_uploads`` so the user can stop it with
+    ``/cancel``.
 
     Args:
         client: Active bot client.
@@ -159,18 +160,8 @@ async def upload_command(client: Client, message: SafeMessage) -> None:
     Returns:
         None
     """
-    all_args = message.command[1:] if len(message.command) > 1 else []
-
-    # Parse destination flag from any position in the argument list.
-    dest: str = "tg"
-    filtered_args: list[str] = []
-    for arg in all_args:
-        if arg.lower() == "-gd":
-            dest = "gd"
-        elif arg.lower() == "-tg":
-            dest = "tg"
-        else:
-            filtered_args.append(arg)
+    dest: str = "gd" if "gd" in message.flags else "tg"
+    filtered_args = message.args
 
     # Validate Google Drive configuration early when -gd is requested.
     if dest == "gd" and GDRIVE_SERVICE_ACCOUNT_FILE is None:

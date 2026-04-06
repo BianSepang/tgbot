@@ -96,6 +96,33 @@ class SafeMessage:
         return result if isinstance(result, list) else []
 
     @property
+    def flags(self) -> frozenset[str]:
+        """Dash-prefixed flag tokens from the command arguments, without the leading dash.
+
+        Scans ``command[1:]`` for tokens matching ``-<name>`` and returns
+        the names (without ``-``) as a frozen set.  Non-flag arguments are
+        ignored.  Token matching is case-insensitive; stored in lower-case.
+
+        Returns:
+            A ``frozenset`` of flag name strings, e.g. ``frozenset({"gd"})``.
+        """
+        return frozenset(
+            tok[1:].lower() for tok in self.command[1:] if tok.startswith("-") and len(tok) > 1
+        )
+
+    @property
+    def args(self) -> list[str]:
+        """Command arguments with all dash-flag tokens removed.
+
+        Returns ``command[1:]`` filtered to exclude any token that starts
+        with ``-`` followed by at least one character.
+
+        Returns:
+            List of non-flag argument strings in their original order.
+        """
+        return [tok for tok in self.command[1:] if not (tok.startswith("-") and len(tok) > 1)]
+
+    @property
     def reply_to_message(self) -> SafeMessage | None:
         """Message this message replies to, wrapped in ``SafeMessage``."""
         msg = self._msg.reply_to_message
