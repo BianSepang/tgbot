@@ -14,10 +14,14 @@ from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any, TypedDict
 
-import aiofiles
 import aiohttp
 
-_SCOPES: list[str] = ["https://www.googleapis.com/auth/drive.file"]
+from utils.fileio import close_file, open_binary, read_text, seek_and_read
+
+_SCOPES: list[str] = [
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/drive.metadata.readonly",
+]
 
 # 10 MB per resumable-upload chunk — ensures regular progress callbacks
 # and avoids the 100 MB default that uploads the whole file in one shot
@@ -55,6 +59,26 @@ class DriveFileResult(TypedDict):
     name: str
     webViewLink: str
     size: str
+
+
+class DriveListItem(TypedDict):
+    """Metadata for a single item returned by a Drive folder listing.
+
+    Attributes:
+        id: Unique file/folder identifier assigned by Drive.
+        name: Display name of the file or folder.
+        mimeType: MIME type string; use ``"application/vnd.google-apps.folder"``
+            to detect folders.
+        size: File size in bytes as a string, or an empty string for folders
+            and Google Workspace documents that have no binary size.
+        webViewLink: URL for opening the item in a browser.
+    """
+
+    id: str
+    name: str
+    mimeType: str
+    size: str
+    webViewLink: str
 
 
 async def _get_access_token(session: aiohttp.ClientSession) -> str:
@@ -98,8 +122,7 @@ async def _get_access_token(session: aiohttp.ClientSession) -> str:
         from google.auth import crypt as google_crypt  # type: ignore[import-untyped]
         from google.auth import jwt as google_jwt  # type: ignore[import-untyped]
 
-        async with aiofiles.open(GDRIVE_SERVICE_ACCOUNT_FILE) as sa_fh:
-            sa_info: dict[str, str] = json.loads(await sa_fh.read())
+        sa_info: dict[str, str] = json.loads(await read_text(GDRIVE_SERVICE_ACCOUNT_FILE))
 
         signer: object = google_crypt.RSASigner.from_service_account_info(sa_info)
         iat = int(time.time())
@@ -257,10 +280,10 @@ async def upload_to_drive(
 ) -> DriveFileResult:
     """Uploads a local file to Google Drive using a resumable multipart upload.
 
-    All I/O is fully non-blocking: the file is read with ``aiofiles`` and all
-    HTTP traffic uses ``aiohttp``.  Progress callbacks are dispatched as
-    fire-and-forget ``asyncio`` tasks so a slow Telegram edit can never stall
-    the upload loop.
+    All I/O is fully non-blocking: the file is read with ``asyncio.to_thread``-backed
+    helpers from ``utils.fileio`` and all HTTP traffic uses ``aiohttp``.  Progress
+    callbacks are dispatched as fire-and-forget ``asyncio`` tasks so a slow Telegram
+    edit can never stall the upload loop.
 
     Args:
         file_path: Path to the local file to upload.
@@ -328,14 +351,13 @@ async def upload_to_drive(
 
         # ── Step 2: Upload file in chunks ───────────────────────────────────
         bytes_sent: int = 0
-
-        async with aiofiles.open(str(resolved_path), "rb") as fh:
+        fh = await open_binary(str(resolved_path))
+        try:
             while bytes_sent < total_bytes:
                 if cancel_event is not None and cancel_event.is_set():
                     raise asyncio.CancelledError("Upload cancelled by user.")
 
-                await fh.seek(bytes_sent)
-                chunk = await fh.read(_CHUNK_SIZE)
+                chunk = await seek_and_read(fh, bytes_sent, _CHUNK_SIZE)
                 if not chunk:
                     raise RuntimeError("Unexpected end of file during upload.")
 
@@ -358,6 +380,8 @@ async def upload_to_drive(
                 bytes_sent += len(chunk)
                 if progress_callback is not None:
                     asyncio.create_task(progress_callback(bytes_sent, total_bytes))
+        finally:
+            await close_file(fh)
 
     raise RuntimeError("Upload loop completed without a final response from Drive.")
 
@@ -425,3 +449,90 @@ async def get_shareable_link(file_id: str) -> str:
                 )
             result: dict[str, str] = await resp.json()  # type: ignore[assignment]
             return result.get("webViewLink", "")
+
+
+async def list_drive_folder(
+    folder_id: str,
+    search: str | None = None,
+    page_token: str | None = None,
+    page_size: int = 20,
+) -> tuple[list[DriveListItem], str | None]:
+    """Lists files and folders that are direct children of a Google Drive folder.
+
+    Calls the Drive v3 ``files.list`` endpoint and returns one page of results
+    ordered by folder-first, then natural name order.  Results are filtered to
+    direct children of ``folder_id`` that are not trashed.  Providing
+    ``search`` narrows the results to items whose name contains the given
+    substring (Drive ``name contains`` predicate, case-insensitive).
+
+    Single quotes in ``search`` are escaped to ``\\'`` before embedding in the
+    query string to prevent Drive query injection.
+
+    Args:
+        folder_id: Drive ID of the parent folder to list.
+        search: Optional substring to filter items by name.  Pass ``None``
+            (default) to list all direct children.
+        page_token: Continuation token from a previous call.  Pass ``None``
+            (default) to start from the first page.
+        page_size: Maximum number of items to return per page (1-1000).
+            Defaults to 20.
+
+    Returns:
+        A ``(items, next_page_token)`` tuple where ``items`` is a list of
+        :class:`DriveListItem` dicts and ``next_page_token`` is the opaque
+        token for the following page, or ``None`` when the last page has been
+        reached.
+
+    Raises:
+        RuntimeError: When Google Drive is not configured or the API responds
+            with a non-200 status code.
+    """
+    if search is not None:
+        escaped = search.replace("'", "\\'")
+        q = f"'{folder_id}' in parents and name contains '{escaped}' and trashed = false"
+    else:
+        q = f"'{folder_id}' in parents and trashed = false"
+
+    params: dict[str, str] = {
+        "q": q,
+        "fields": "nextPageToken,files(id,name,mimeType,size,webViewLink)",
+        "pageSize": str(page_size),
+        "orderBy": "folder,name_natural",
+        "supportsAllDrives": "true",
+        "includeItemsFromAllDrives": "true",
+        "corpora": "user",
+    }
+    if page_token is not None:
+        params["pageToken"] = page_token
+
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        token = await _get_access_token(session)
+        async with session.get(
+            _DRIVE_FILES_URL,
+            params=params,
+            headers={"Authorization": f"Bearer {token}"},
+        ) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise RuntimeError(f"Drive list failed ({resp.status}): {body[:300]}")
+            data: dict[str, object] = await resp.json()
+
+    raw_files_obj: object = data.get("files", [])
+    items: list[DriveListItem] = []
+    if isinstance(raw_files_obj, list):
+        for entry in raw_files_obj:
+            if not isinstance(entry, dict):
+                continue
+            items.append(
+                DriveListItem(
+                    id=str(entry.get("id", "")),
+                    name=str(entry.get("name", "")),
+                    mimeType=str(entry.get("mimeType", "")),
+                    size=str(entry.get("size", "")),
+                    webViewLink=str(entry.get("webViewLink", "")),
+                )
+            )
+
+    next_token_obj: object = data.get("nextPageToken")
+    return items, (str(next_token_obj) if isinstance(next_token_obj, str) else None)

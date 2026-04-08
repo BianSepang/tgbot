@@ -6,7 +6,6 @@ import os
 import time
 import urllib.parse
 
-import aiofiles.os
 from pyrogram import Client
 
 from core.config import ADMIN_IDS
@@ -29,6 +28,7 @@ from utils.download_upload import (
     build_panel_text,
     cleanup_file,
 )
+from utils.fileio import file_exists
 from utils.ytdl_utils import validate_url
 
 logger = logging.getLogger(__name__)
@@ -201,7 +201,7 @@ async def _monitor_download(
 
         if aria2_status == "complete":
             file_path = await filepath_from_aria2(status)
-            if file_path and await aiofiles.os.path.exists(file_path):
+            if file_path and await file_exists(file_path):
                 _download_succeeded = True
                 _cmd_msg_id: int | None = None
 
@@ -261,7 +261,7 @@ async def _monitor_download(
                     file_path = await filepath_from_aria2(final_status)
                 except Exception:
                     pass
-            if file_path and await aiofiles.os.path.exists(file_path):
+            if file_path and await file_exists(file_path):
                 await cleanup_file(file_path, logger)
 
         # Remove finished entry and task handle; if last, finalize the panel.

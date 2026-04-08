@@ -9,7 +9,6 @@ import uuid
 from collections.abc import Mapping
 from typing import Literal, cast
 
-import aiofiles.os
 from pyrogram import Client
 from pyrogram.types import (
     InlineKeyboardButton,
@@ -27,6 +26,7 @@ from utils.download_upload import (
     cleanup_file,
     format_duration,
 )
+from utils.fileio import file_exists, remove_file
 from utils.ytdl_session import get_ytdl_state, get_ytsearch_state
 from utils.ytdl_utils import (
     DownloadProgress,
@@ -736,7 +736,7 @@ async def _download_via_aria2c(
                 pass
         for path in stream_paths:
             try:
-                await aiofiles.os.remove(path)
+                await remove_file(path)
             except OSError:
                 pass
         raise
@@ -1011,10 +1011,10 @@ async def _execute_download(
         await query.message.edit_text(f"❌ **An error occurred:**\n`{err}`")
 
     finally:
-        if file_path and await aiofiles.os.path.exists(file_path):
+        if file_path and await file_exists(file_path):
             await cleanup_file(file_path, logger)
 
-        if thumbnail_path and await aiofiles.os.path.exists(thumbnail_path):
+        if thumbnail_path and await file_exists(thumbnail_path):
             await cleanup_file(thumbnail_path, logger)
 
         if short_id in ytdl_state:

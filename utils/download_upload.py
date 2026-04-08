@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 from typing import Literal, TypedDict
 
-import aiofiles.os
+from utils.fileio import remove_file
 
 
 class StatusEntry(TypedDict):
@@ -229,7 +229,7 @@ async def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:
         None
     """
     try:
-        await aiofiles.os.remove(path)
+        await remove_file(path)
         file_logger.info("Cleaned up file: %s", path)
     except FileNotFoundError:
         pass
@@ -238,7 +238,7 @@ async def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:
 
     aria2_control = Path(path).with_suffix(Path(path).suffix + ".aria2")
     try:
-        await aiofiles.os.remove(aria2_control)
+        await remove_file(aria2_control)
         file_logger.info("Cleaned up aria2 control file: %s", aria2_control)
     except FileNotFoundError:
         pass

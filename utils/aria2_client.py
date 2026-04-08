@@ -10,10 +10,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict, cast
 
-import aiofiles.os
 import aiohttp
 
 from core.message import SafeMessage
+from utils.fileio import file_exists
 
 logger = logging.getLogger(__name__)
 
@@ -474,7 +474,7 @@ async def filepath_from_aria2(status: Aria2Status) -> str | None:
         first = files[0]
         if isinstance(first, dict):
             path = first.get("path")
-            if isinstance(path, str) and path and await aiofiles.os.path.exists(path):
+            if isinstance(path, str) and path and await file_exists(path):
                 return path
     return None
 

@@ -7,14 +7,15 @@ import os
 import time
 import uuid
 from pathlib import Path
+from typing import TypedDict
 
-import aiofiles.os
 from pyrogram import Client
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardButtonBuy, InlineKeyboardMarkup
 
-from core.config import GDRIVE_SERVICE_ACCOUNT_FILE, UPLOAD_MODE
+from core.config import GDRIVE_FOLDER_ID, GDRIVE_SERVICE_ACCOUNT_FILE, UPLOAD_MODE
 from core.filters import admin_filter
-from core.handler import command
-from core.message import SafeMessage
+from core.handler import command, on_callback_query
+from core.message import SafeCallbackQuery, SafeMessage
 from utils.aria2_client import (
     Aria2Status,
     add_uri,
@@ -32,7 +33,14 @@ from utils.download_upload import (
     format_duration,
     format_size,
 )
-from utils.gdrive_client import DriveFileResult, set_public_permission, upload_to_drive
+from utils.fileio import is_file
+from utils.gdrive_client import (
+    DriveFileResult,
+    DriveListItem,
+    list_drive_folder,
+    set_public_permission,
+    upload_to_drive,
+)
 from utils.ytdl_utils import validate_url
 
 logger = logging.getLogger(__name__)
@@ -48,6 +56,113 @@ _STATUS_HEADER: str = "📋 **Uploads**"
 
 # Maps chat_id → {upload_id: (task, status_msg)} for active /upload operations.
 _active_uploads: dict[int, dict[str, tuple[asyncio.Task[None], SafeMessage]]] = {}
+
+
+class _GdlistSession(TypedDict):
+    """Per-session state for an active /gdlist pagination context.
+
+    Attributes:
+        folder_id: Google Drive folder ID being listed.
+        search: Optional name-filter term; ``None`` when listing all items.
+        user_id: Telegram user ID who initiated the command.
+        page_num: Current 1-based page number.
+        page_token_stack: Stack of page tokens where index 0 is always
+            ``None`` (first page) and each subsequent entry is the token
+            needed to reach that page.
+    """
+
+    folder_id: str
+    search: str | None
+    user_id: int
+    page_num: int
+    page_token_stack: list[str | None]
+
+
+# Maps short_id → gdlist session for active /gdlist pagination contexts.
+_gdlist_sessions: dict[str, _GdlistSession] = {}
+
+
+def _build_gdlist_text(
+    items: list[DriveListItem],
+    page_num: int,
+    search: str | None = None,
+) -> str:
+    """Formats a page of Drive listing results into a Telegram Markdown message.
+
+    Produces a numbered list with a folder/file icon, a clickable item name,
+    the Drive file ID in monospace, and the file size (or an em-dash for
+    folders and items without a known size).
+
+    Args:
+        items: List of :class:`DriveListItem` dicts to render.
+        page_num: Current 1-based page number shown in the header.
+        search: Active search term to display in the header, or ``None``.
+
+    Returns:
+        A Pyrogram Markdown string ready to be sent as a message.
+    """
+    header = f"📂 **Google Drive** — Page {page_num}"
+    if search is not None:
+        header += f' | Search: "{search}"'
+    lines: list[str] = [header, ""]
+    for n, item in enumerate(items, start=1):
+        is_folder = item["mimeType"] == "application/vnd.google-apps.folder"
+        icon = "📁" if is_folder else "📄"
+        if not is_folder and item["size"]:
+            try:
+                size_str = format_size(int(item["size"]))
+            except ValueError:
+                size_str = "—"
+        else:
+            size_str = "—"
+        lines.append(
+            f"{n}. {icon} [{item['name']}]({item['webViewLink']}) — ID: `{item['id']}` — {size_str}"
+        )
+    return "\n".join(lines)
+
+
+def _build_gdlist_keyboard(
+    short_id: str,
+    next_page_token: str | None,
+    *,
+    has_prev: bool,
+    prev_token: str | None = None,
+) -> InlineKeyboardMarkup | None:
+    """Builds the inline keyboard for /gdlist pagination.
+
+    Returns ``None`` when neither a previous nor a next page exists, so the
+    caller can skip attaching a keyboard entirely.
+
+    Args:
+        short_id: 8-character hex session identifier embedded in callback data.
+        next_page_token: Drive page token for the following page, or ``None``
+            when the current page is the last.
+        has_prev: ``True`` when a previous page is available.
+        prev_token: Drive page token to re-fetch the previous page.  Only
+            used when ``has_prev`` is ``True``; may be ``None`` for page 1.
+
+    Returns:
+        An :class:`InlineKeyboardMarkup` with a single row of Prev / Next
+        buttons, or ``None`` when no navigation is possible.
+    """
+    row: list[InlineKeyboardButton | InlineKeyboardButtonBuy] = []
+    if has_prev:
+        row.append(
+            InlineKeyboardButton(
+                "◀ Prev",
+                callback_data=f"gdlist:prev:{short_id}:{prev_token or ''}",
+            )
+        )
+    if next_page_token is not None:
+        row.append(
+            InlineKeyboardButton(
+                "Next ▶",
+                callback_data=f"gdlist:next:{short_id}:{next_page_token}",
+            )
+        )
+    if not row:
+        return None
+    return InlineKeyboardMarkup([row])
 
 
 def _media_file_name(message: SafeMessage) -> str | None:
@@ -457,7 +572,7 @@ async def _run_upload(
                     )
                     return
 
-                if not await aiofiles.os.path.isfile(str(requested)):
+                if not await is_file(requested):
                     await status_msg.edit_text(f"❌ **File not found:** `{path_arg}`")
                     return
 
@@ -726,3 +841,152 @@ async def _run_upload(
             chat_uploads.pop(upload_id, None)
             if not chat_uploads:
                 _active_uploads.pop(chat_id, None)
+
+
+@command(
+    "gdlist",
+    category="Media",
+    description=(
+        "List files and folders in the configured Google Drive folder. "
+        "Optionally pass a search term to filter by name."
+    ),
+    plugin="upload",
+    usage="[search term]",
+    aliases=["gdl"],
+    extra_filters=admin_filter,
+)
+async def gdlist_command(client: Client, message: SafeMessage) -> None:
+    """Lists the contents of the configured Google Drive folder.
+
+    When called without arguments all direct children of ``GDRIVE_FOLDER_ID``
+    are listed (folders first, then files, ordered by natural name).  When an
+    argument is supplied the results are filtered to items whose name contains
+    the given substring using the Drive ``name contains`` query predicate.
+
+    Results are displayed as a numbered list with inline keyboard navigation
+    buttons when the folder has more than one page of items.
+
+    Args:
+        client: Active bot client (unused; required by handler signature).
+        message: Incoming command message.
+
+    Returns:
+        None
+    """
+    _ = client  # required by handler signature; unused here
+
+    if GDRIVE_SERVICE_ACCOUNT_FILE is None:
+        await message.reply_text(
+            "❌ **Google Drive is not configured.**\n\n"
+            "Add a `[gdrive]` section with `service_account_file` and `folder_id` "
+            "to `config.toml`, then restart the bot."
+        )
+        return
+
+    if GDRIVE_FOLDER_ID is None:
+        await message.reply_text(
+            "❌ **No Drive folder configured.**\n\n"
+            "Set `folder_id` in the `[gdrive]` section of `config.toml`."
+        )
+        return
+
+    search: str | None = " ".join(message.args) or None
+    status_msg = await message.reply_text("⏳ **Fetching...**")
+
+    try:
+        items, next_page_token = await list_drive_folder(GDRIVE_FOLDER_ID, search=search)
+    except RuntimeError as exc:
+        await status_msg.edit_text(f"❌ **Drive API error:** `{str(exc)[:300]}`")
+        return
+
+    if not items:
+        if search is not None:
+            await status_msg.edit_text(f'📂 No results for "{search}".')
+        else:
+            await status_msg.edit_text("📂 No files found.")
+        return
+
+    short_id = uuid.uuid4().hex[:8]
+    _gdlist_sessions[short_id] = _GdlistSession(
+        folder_id=GDRIVE_FOLDER_ID,
+        search=search,
+        user_id=message.from_user.id if message.from_user else 0,
+        page_num=1,
+        page_token_stack=[None],
+    )
+
+    text = _build_gdlist_text(items, page_num=1, search=search)
+    keyboard = _build_gdlist_keyboard(short_id, next_page_token, has_prev=False)
+    await status_msg.edit_text(text, reply_markup=keyboard, disable_web_page_preview=True)
+
+
+@on_callback_query(
+    r"^gdlist:(next|prev):([a-f0-9]{8}):(.*)$",
+    extra_filters=admin_filter,
+)
+async def gdlist_page_callback(client: Client, query: SafeCallbackQuery) -> None:
+    """Handles Next / Prev page navigation for /gdlist.
+
+    Parses the callback data to extract the direction, session ID, and the
+    Drive page token for the target page.  Updates the session's
+    ``page_token_stack`` and ``page_num``, fetches the new page from Drive,
+    and edits the original message with the refreshed listing.
+
+    Args:
+        client: Active bot client (unused; required by handler signature).
+        query: Incoming callback query from a /gdlist pagination button.
+
+    Returns:
+        None
+    """
+    _ = client  # required by handler signature; unused here
+
+    m = query.matches[0]
+    direction: str = m.group(1)
+    short_id: str = m.group(2)
+    page_token_str: str = m.group(3)
+
+    session = _gdlist_sessions.get(short_id)
+    if session is None:
+        await query.answer("Session expired.", show_alert=True)
+        return
+
+    if query.from_user is None or query.from_user.id != session["user_id"]:
+        await query.answer("This session belongs to another user.", show_alert=True)
+        return
+
+    page_token: str | None = page_token_str if page_token_str else None
+    page_token_stack = session["page_token_stack"]
+
+    if direction == "next":
+        page_token_stack.append(page_token)
+        session["page_num"] += 1
+    else:
+        # prev — pop the current page token; the previous page's token
+        # is now at the top of the stack.
+        if len(page_token_stack) > 1:
+            page_token_stack.pop()
+        session["page_num"] = max(1, session["page_num"] - 1)
+
+    try:
+        items, next_page_token = await list_drive_folder(
+            session["folder_id"],
+            search=session["search"],
+            page_token=page_token,
+        )
+    except RuntimeError as exc:
+        await query.answer(f"Drive API error: {str(exc)[:200]}", show_alert=True)
+        return
+
+    has_prev = len(page_token_stack) > 1
+    prev_token: str | None = page_token_stack[-2] if len(page_token_stack) > 1 else None
+
+    text = _build_gdlist_text(items, page_num=session["page_num"], search=session["search"])
+    keyboard = _build_gdlist_keyboard(
+        short_id,
+        next_page_token,
+        has_prev=has_prev,
+        prev_token=prev_token,
+    )
+    await query.message.edit_text(text, reply_markup=keyboard, disable_web_page_preview=True)
+    await query.answer()

@@ -13,10 +13,10 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TypedDict, cast
 
-import aiofiles.os
 import yt_dlp
 
 from core.config import YTDL_COOKIES_FILE
+from utils.fileio import file_exists, remove_file
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,7 @@ async def _find_file_by_extensions(
     """
     for ext in extensions:
         candidate = base_path + ext
-        if await aiofiles.os.path.exists(candidate):
+        if await file_exists(candidate):
             return candidate
     return None
 
@@ -195,7 +195,7 @@ async def _process_thumbnail(media_path: str) -> str | None:
         resolved = Path(path).resolve()
         if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
             try:
-                await aiofiles.os.remove(path)
+                await remove_file(path)
             except OSError:
                 pass
             return None
@@ -248,7 +248,7 @@ async def _process_thumbnail(media_path: str) -> str | None:
     # only the processed _thumb.jpg needs cleanup by the caller.
     if thumb_src != thumb_dst:
         try:
-            await aiofiles.os.remove(thumb_src)
+            await remove_file(thumb_src)
         except OSError:
             pass
 
@@ -755,7 +755,7 @@ async def postprocess_aria2_download(
             raise OSError("ffmpeg stream merge failed; cannot produce output file")
         for path in downloaded_paths:
             try:
-                await aiofiles.os.remove(path)
+                await remove_file(path)
             except OSError:
                 pass
 
@@ -769,7 +769,7 @@ async def postprocess_aria2_download(
             final_path = source
         elif source != final_path:
             try:
-                await aiofiles.os.remove(source)
+                await remove_file(source)
             except OSError:
                 pass
 
@@ -787,7 +787,7 @@ async def postprocess_aria2_download(
                 final_path = source
             elif source != final_path:
                 try:
-                    await aiofiles.os.remove(source)
+                    await remove_file(source)
                 except OSError:
                     pass
 
@@ -950,7 +950,7 @@ async def download_video(
         _first = _requested[-1]
         if isinstance(_first, dict):
             _actual = _first.get("filepath")
-            if isinstance(_actual, str) and await aiofiles.os.path.exists(
+            if isinstance(_actual, str) and await file_exists(
                 _actual,
             ):
                 file_path = _actual
@@ -961,7 +961,7 @@ async def download_video(
             # regardless of the original container — resolve explicitly.
             base_path = os.path.splitext(file_path)[0]
             mp3_path = base_path + ".mp3"
-            if await aiofiles.os.path.exists(mp3_path):
+            if await file_exists(mp3_path):
                 file_path = mp3_path
             else:
                 file_path = (
@@ -971,7 +971,7 @@ async def download_video(
                     )
                     or file_path
                 )
-        elif not await aiofiles.os.path.exists(file_path):
+        elif not await file_exists(file_path):
             # Native container — locate the file yt-dlp actually wrote.
             logger.warning(
                 "Expected audio file not found: %s; scanning for alternatives",
@@ -985,7 +985,7 @@ async def download_video(
                 )
                 or file_path
             )
-    elif not await aiofiles.os.path.exists(file_path):
+    elif not await file_exists(file_path):
         logger.warning(
             "Expected video file not found: %s; scanning for alternatives",
             file_path,
