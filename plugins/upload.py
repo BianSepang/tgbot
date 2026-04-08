@@ -89,9 +89,11 @@ def _build_gdlist_text(
 ) -> str:
     """Formats a page of Drive listing results into a Telegram Markdown message.
 
-    Produces a numbered list with a folder/file icon, a clickable item name,
-    the Drive file ID in monospace, and the file size (or an em-dash for
-    folders and items without a known size).
+    Produces a tight numbered list where each entry spans three lines:
+    the item number with icon and clickable name, a bold ``ID:`` label with
+    the Drive file ID in monospace, and a bold ``Size:`` label with the
+    human-readable file size (or an em-dash for folders and items without a
+    known binary size).
 
     Args:
         items: List of :class:`DriveListItem` dicts to render.
@@ -115,9 +117,9 @@ def _build_gdlist_text(
                 size_str = "—"
         else:
             size_str = "—"
-        lines.append(
-            f"{n}. {icon} [{item['name']}]({item['webViewLink']}) — ID: `{item['id']}` — {size_str}"
-        )
+        lines.append(f"{n}. {icon} [{item['name']}]({item['webViewLink']})")
+        lines.append(f"   **ID:** `{item['id']}`")
+        lines.append(f"   **Size:** {size_str}")
     return "\n".join(lines)
 
 
