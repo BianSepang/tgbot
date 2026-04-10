@@ -21,6 +21,7 @@ from utils.fileio import close_file, open_binary, read_text, seek_and_read
 _SCOPES: list[str] = [
     "https://www.googleapis.com/auth/drive.file",
     "https://www.googleapis.com/auth/drive.metadata.readonly",
+    "https://www.googleapis.com/auth/drive",
 ]
 
 # 10 MB per resumable-upload chunk — ensures regular progress callbacks
@@ -536,3 +537,75 @@ async def list_drive_folder(
 
     next_token_obj: object = data.get("nextPageToken")
     return items, (str(next_token_obj) if isinstance(next_token_obj, str) else None)
+
+
+async def delete_drive_file(file_id: str) -> tuple[str, str]:
+    """Fetches metadata for and then permanently deletes a Google Drive file or folder.
+
+    Two sequential Drive API calls are made: a ``GET`` to retrieve the item's
+    ``name`` and ``size`` fields (so the caller can show the user what was
+    deleted), followed by a ``DELETE`` to permanently remove the item.  Both
+    calls share a single ``aiohttp`` session.
+
+    Args:
+        file_id: The Drive file or folder ID to delete.
+
+    Returns:
+        A ``(name, size_str)`` tuple where ``name`` is the display name of
+        the deleted item and ``size_str`` is the size in bytes as a string,
+        or an empty string when no binary size is available (e.g. folders).
+
+    Raises:
+        RuntimeError: When Google Drive is not configured.
+        FileNotFoundError: When no item with ``file_id`` exists in Drive
+            (HTTP 404 from either the GET or the DELETE).
+        PermissionError: When the service account lacks permission to access
+            or delete the item (HTTP 403).
+        RuntimeError: On any other non-2xx response from the Drive API.
+    """
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        token = await _get_access_token(session)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # ── Step 1: Fetch metadata before deletion ──────────────────────────
+        async with session.get(
+            f"{_DRIVE_FILES_URL}/{file_id}",
+            params={"fields": "name,size", "supportsAllDrives": "true"},
+            headers=headers,
+        ) as meta_resp:
+            if meta_resp.status == 404:
+                raise FileNotFoundError(f"No file with ID '{file_id}' found in Drive.")
+            if meta_resp.status == 403:
+                raise PermissionError(
+                    f"Insufficient permissions to access file '{file_id}'."
+                )
+            if meta_resp.status != 200:
+                body = await meta_resp.text()
+                raise RuntimeError(
+                    f"Drive metadata fetch failed ({meta_resp.status}): {body[:300]}"
+                )
+            meta: dict[str, str] = await meta_resp.json()  # type: ignore[assignment]
+
+        name: str = meta.get("name", "")
+        size_str: str = meta.get("size", "")
+
+        # ── Step 2: Delete the file ─────────────────────────────────────────
+        async with session.delete(
+            f"{_DRIVE_FILES_URL}/{file_id}",
+            params={"supportsAllDrives": "true"},
+            headers=headers,
+        ) as del_resp:
+            if del_resp.status == 404:
+                raise FileNotFoundError(f"No file with ID '{file_id}' found in Drive.")
+            if del_resp.status == 403:
+                raise PermissionError(
+                    f"Insufficient permissions to delete file '{file_id}'."
+                )
+            if del_resp.status != 204:
+                body = await del_resp.text()
+                raise RuntimeError(
+                    f"Drive delete failed ({del_resp.status}): {body[:300]}"
+                )
+
+    return name, size_str

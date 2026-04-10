@@ -37,6 +37,7 @@ from utils.fileio import is_file
 from utils.gdrive_client import (
     DriveFileResult,
     DriveListItem,
+    delete_drive_file,
     list_drive_folder,
     set_public_permission,
     upload_to_drive,
@@ -992,3 +993,67 @@ async def gdlist_page_callback(client: Client, query: SafeCallbackQuery) -> None
     )
     await query.message.edit_text(text, reply_markup=keyboard, disable_web_page_preview=True)
     await query.answer()
+
+
+@command(
+    "gddel",
+    category="Media",
+    description="Delete a file or folder from Google Drive by its file ID.",
+    plugin="upload",
+    usage="<fileId>",
+    aliases=["gdd"],
+    extra_filters=admin_filter,
+)
+async def gddel_command(client: Client, message: SafeMessage) -> None:
+    """Permanently deletes a Google Drive file or folder by its file ID.
+
+    Validates configuration and the supplied file ID, fetches the file's
+    name and size for the confirmation reply, then issues a Drive API
+    delete request.  No confirmation step is shown — deletion is immediate.
+
+    Args:
+        client: Active bot client (unused; required by handler signature).
+        message: Incoming command message containing the Drive file ID as
+            the first (and only expected) argument.
+
+    Returns:
+        None
+    """
+    _ = client  # required by handler signature; unused here
+
+    if GDRIVE_SERVICE_ACCOUNT_FILE is None:
+        await message.reply_text(
+            "❌ **Google Drive is not configured.**\n\n"
+            "Add a `[gdrive]` section with `service_account_file` to `config.toml`, "
+            "then restart the bot."
+        )
+        return
+
+    file_id: str | None = " ".join(message.args).strip() or None
+    if file_id is None:
+        await message.reply_text(
+            "**Usage:** `/gddel <fileId>`\nProvide the Google Drive file ID to delete."
+        )
+        return
+
+    try:
+        name, size_str = await delete_drive_file(file_id)
+    except FileNotFoundError:
+        await message.reply_text(
+            f"❌ **File not found:** No file with ID `{file_id}` exists in Drive."
+        )
+        return
+    except PermissionError as exc:
+        await message.reply_text(f"❌ **Permission denied:** `{exc}`")
+        return
+    except RuntimeError as exc:
+        await message.reply_text(f"❌ **Drive API error:** `{str(exc)[:300]}`")
+        return
+
+    size_display = format_size(int(size_str)) if size_str else "—"
+    await message.reply_text(
+        "🗑️ **Deleted successfully.**\n"
+        f"**Filename:** `{name}`\n"
+        f"**ID:** `{file_id}`\n"
+        f"**Size:** {size_display}"
+    )
