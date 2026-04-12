@@ -4,13 +4,20 @@ import asyncio
 import logging
 import mimetypes
 import os
+import re
 import time
 import uuid
 from pathlib import Path
 from typing import TypedDict
 
 from pyrogram import Client
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardButtonBuy, InlineKeyboardMarkup
+from pyrogram.errors import FloodWait
+from pyrogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardButtonBuy,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from core.config import GDRIVE_FOLDER_ID, GDRIVE_SERVICE_ACCOUNT_FILE, UPLOAD_MODE
 from core.filters import admin_filter
@@ -37,12 +44,13 @@ from utils.fileio import is_file
 from utils.gdrive_client import (
     DriveFileResult,
     DriveListItem,
+    create_drive_folder,
     delete_drive_file,
     list_drive_folder,
     set_public_permission,
     upload_to_drive,
 )
-from utils.ytdl_utils import validate_url
+from utils.ytdl_utils import extract_video_thumbnail, ffprobe_metadata, validate_url
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +59,9 @@ _DOWNLOADS_DIR: Path = Path("downloads").resolve()
 
 os.makedirs("downloads", exist_ok=True)
 
-_STATUS_EDIT_INTERVAL_SECONDS: float = 5.0
+_STATUS_EDIT_INTERVAL_SECONDS: float = 10.0
 _URL_POLL_INTERVAL_SECONDS: float = 3.0
+_FLOODWAIT_MAX_RETRIES: int = 3
 _STATUS_HEADER: str = "📋 **Uploads**"
 
 # Maps chat_id → {upload_id: (task, status_msg)} for active /upload operations.
@@ -220,6 +229,564 @@ def _detect_tg_media_type(file_path: Path) -> str:
     return "document"
 
 
+def _tg_message_link(chat_id: int, message_id: int) -> str:
+    """Builds a clickable Telegram deep link to a specific message.
+
+    Strips the ``-100`` prefix from supergroup / channel chat IDs so the
+    resulting URL uses the bare numeric ID as expected by ``t.me/c``.
+
+    Args:
+        chat_id: Telegram chat identifier (may carry the ``-100`` prefix).
+        message_id: Telegram message identifier.
+
+    Returns:
+        A ``https://t.me/c/<chat_id>/<message_id>`` URL string.
+    """
+    raw = str(chat_id)
+    if raw.startswith("-100"):
+        raw = raw[4:]
+    return f"https://t.me/c/{raw}/{message_id}"
+
+
+def _natural_sort_key(path: Path) -> list[int | str]:
+    """Produces a sort key that orders numeric segments numerically.
+
+    Splits the filename into alternating non-digit / digit chunks so that
+    e.g. ``file_2`` sorts before ``file_10``.
+
+    Args:
+        path: File or directory path whose name is to be sorted.
+
+    Returns:
+        A list of ``str`` and ``int`` parts suitable for use as a ``key=``
+        argument in :func:`sorted`.
+    """
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", path.name.lower())]
+
+
+def _collect_folder_files(folder_path: Path) -> list[tuple[Path, str]]:
+    """Walks a directory tree depth-first and returns all non-symlink files.
+
+    The tree is traversed alphabetically (case-insensitive) at every level.
+    Symbolic links are skipped to prevent loops and path-escape exploits.
+    Zero-byte files are included in the result list; callers are responsible
+    for deciding whether to skip them.
+
+    Args:
+        folder_path: Absolute path of the root directory to walk.
+
+    Returns:
+        A list of ``(absolute_path, relative_posix_path)`` tuples, ordered
+        depth-first alphabetically.  The relative path is relative to
+        ``folder_path`` and uses forward slashes on all platforms.
+    """
+    results: list[tuple[Path, str]] = []
+
+    def _walk(current: Path, rel_prefix: str) -> None:
+        try:
+            entries = sorted(current.iterdir(), key=_natural_sort_key)
+        except PermissionError:
+            logger.warning("Permission denied reading directory: %s", current)
+            return
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            rel = f"{rel_prefix}{entry.name}" if rel_prefix else entry.name
+            if entry.is_dir():
+                _walk(entry, f"{rel}/")
+            elif entry.is_file():
+                results.append((entry, rel))
+
+    _walk(folder_path, "")
+    return results
+
+
+async def _upload_folder(
+    client: Client,
+    message: SafeMessage,
+    upload_id: str,
+    status_msg: SafeMessage,
+    folder_path: Path,
+    dest: str,
+) -> None:
+    """Uploads all files in a local directory tree to Telegram or Google Drive.
+
+    For Google Drive (``dest == "gd"``), the exact local sub-tree is
+    mirrored under ``GDRIVE_FOLDER_ID``: every sub-directory is created as a
+    Drive folder and each file is uploaded into its corresponding Drive parent.
+    Public permission is set once on ``GDRIVE_FOLDER_ID`` after all files have
+    been uploaded.
+
+    For Telegram (``dest == "tg"``), each file is sent as an individual
+    message with a caption showing its path relative to the folder root.
+    When ``UPLOAD_MODE == "smart"`` the appropriate ``send_video`` /
+    ``send_audio`` / ``send_photo`` call is used; all other files (and any
+    smart-send failures) fall back to ``send_document``.
+
+    Status is tracked using one :class:`~utils.download_upload.StatusEntry`
+    per file rendered in the shared panel.  The panel header shows overall
+    ``X/Y files`` progress.  Files that fail are logged, marked ``"error"``,
+    and skipped — the remaining files continue uploading.
+
+    Args:
+        client: Active Pyrogram bot client.
+        message: Originating command message (used for ``chat_id`` and reply).
+        upload_id: Short hex ID shown in the panel for ``/cancel`` support.
+        status_msg: Pre-created status message to edit throughout the job.
+        folder_path: Absolute path of the local directory to upload.
+        dest: Upload destination — ``"tg"`` for Telegram or ``"gd"`` for
+            Google Drive.
+
+    Returns:
+        None
+    """
+    chat_id = message.chat.id
+    folder_start = time.time()
+
+    # ── Collect files ────────────────────────────────────────────────────────
+    all_files = await asyncio.to_thread(_collect_folder_files, folder_path)
+
+    if not all_files:
+        await status_msg.edit_text(
+            f"❌ **Folder is empty:** `{folder_path.name}` contains no files."
+        )
+        return
+
+    total_files = len(all_files)
+
+    # Single rolling status entry — reset for each file.
+    current_entry: StatusEntry = StatusEntry(
+        id=upload_id,
+        filename="",
+        status="pending",
+        progress_pct=0.0,
+        current_bytes=0.0,
+        total_bytes=0.0,
+        speed=0.0,
+        eta=0.0,
+        elapsed=0.0,
+        error_msg="",
+    )
+
+    success_count = 0
+    success_items: list[tuple[str, str]] = []  # (rel_path, link)
+    failed_rels: list[tuple[str, str]] = []  # (rel_path, error_msg)
+    total_bytes_done: float = 0.0
+    _last_panel_edit: float = 0.0
+
+    async def _refresh_panel(file_idx: int, force: bool = False) -> None:
+        """Edits the status message with the current file's progress.
+
+        Rate-limited to one edit per ``_STATUS_EDIT_INTERVAL_SECONDS`` unless
+        ``force`` is ``True``.
+
+        Args:
+            file_idx: Zero-based index of the file currently being processed.
+            force: When ``True``, always send the edit regardless of rate limit.
+
+        Returns:
+            None
+        """
+        nonlocal _last_panel_edit
+        now = time.time()
+        if not force and now - _last_panel_edit < _STATUS_EDIT_INTERVAL_SECONDS:
+            return
+        _last_panel_edit = now
+        header = f"📁 **Uploading: {folder_path.name} — {file_idx + 1}/{total_files}**"
+        panel = build_panel_text([current_entry], header)
+        await status_msg.edit_text(panel)
+
+    # ── Google Drive setup ───────────────────────────────────────────────────
+    # Maps relative directory path → Drive folder ID.
+    drive_folder_cache: dict[str, str] = {}
+    # ID of the top-level wrapper folder created on Drive for this upload.
+    root_drive_id: str = ""
+
+    async def _ensure_drive_path(rel_dir: str) -> str:
+        """Returns the Drive folder ID for a relative directory path.
+
+        Creates any missing intermediate folders on Drive, caching each
+        created ID so it is only created once per upload session.  The
+        empty-string root resolves to ``root_drive_id`` — the wrapper
+        folder created for the local folder being uploaded.
+
+        Args:
+            rel_dir: Posix-style relative path of the directory, e.g.
+                ``"subdir/nested"`` or ``""`` for the root folder.
+
+        Returns:
+            Drive folder ID for ``rel_dir``.
+        """
+        if rel_dir == "" or rel_dir == "/":
+            return root_drive_id
+
+        if rel_dir in drive_folder_cache:
+            return drive_folder_cache[rel_dir]
+
+        parts = [p for p in rel_dir.rstrip("/").split("/") if p]
+        current_id: str = root_drive_id
+        built: list[str] = []
+        for part in parts:
+            built.append(part)
+            key = "/".join(built)
+            if key in drive_folder_cache:
+                current_id = drive_folder_cache[key]
+            else:
+                current_id = await create_drive_folder(part, parent_folder_id=current_id or None)
+                drive_folder_cache[key] = current_id
+        return current_id
+
+    # Pre-create all Drive sub-directories (including empty ones).
+    if dest == "gd":
+        await status_msg.edit_text("⏳ **Preparing folder structure on Google Drive…**")
+        # Create the top-level wrapper folder named after the local folder.
+        root_drive_id = await create_drive_folder(
+            folder_path.name, parent_folder_id=GDRIVE_FOLDER_ID or None
+        )
+        seen_dirs: set[str] = set()
+        for _, rel in all_files:
+            parts_path = rel.split("/")[:-1]  # directory components only
+            for depth in range(1, len(parts_path) + 1):
+                dir_key = "/".join(parts_path[:depth])
+                if dir_key not in seen_dirs:
+                    seen_dirs.add(dir_key)
+                    await _ensure_drive_path(dir_key)
+
+        # Also create empty leaf directories (they may have no files under them).
+        all_subdirs = await asyncio.to_thread(_collect_all_subdirs, folder_path)
+        for sub_rel in all_subdirs:
+            if sub_rel not in seen_dirs:
+                seen_dirs.add(sub_rel)
+                await _ensure_drive_path(sub_rel)
+
+    # ── Per-file upload loop ─────────────────────────────────────────────────
+    for file_idx, (file_abs, rel) in enumerate(all_files):
+        # Check cancellation between files.
+        await asyncio.sleep(0)  # yield to event loop so cancellation can be raised
+
+        # Reset the rolling entry for this file.
+        current_entry["filename"] = rel
+        current_entry["status"] = "pending"
+        current_entry["progress_pct"] = 0.0
+        current_entry["current_bytes"] = 0.0
+        current_entry["total_bytes"] = 0.0
+        current_entry["speed"] = 0.0
+        current_entry["eta"] = 0.0
+        current_entry["elapsed"] = 0.0
+        current_entry["error_msg"] = ""
+
+        # Skip zero-byte files with a warning.
+        try:
+            file_size = await asyncio.to_thread(file_abs.stat)
+            if file_size.st_size == 0:
+                logger.warning("Skipping zero-byte file: %s", rel)
+                continue
+        except OSError as stat_err:
+            logger.error("Cannot stat %s: %s", rel, stat_err)
+            current_entry["status"] = "error"
+            current_entry["error_msg"] = str(stat_err)
+            failed_rels.append((rel, str(stat_err)))
+            await _refresh_panel(file_idx, force=True)
+            continue
+
+        current_entry["status"] = "uploading"
+        current_entry["total_bytes"] = float(file_size.st_size)
+        await _refresh_panel(file_idx, force=True)
+
+        # ── Per-file progress callback ────────────────────────────────────
+        _f_start = time.time()
+        _f_last_state: list[float] = [0.0, _f_start]  # [last_bytes, last_tick]
+
+        async def _file_progress(
+            current: int,
+            total: int,
+            _idx: int = file_idx,
+            _start: float = _f_start,
+            _state: list[float] = _f_last_state,
+        ) -> None:
+            """Updates the rolling StatusEntry during a per-file upload.
+
+            Args:
+                current: Bytes transferred so far.
+                total: Total file size in bytes.
+                _idx: Zero-based file index (bound at definition time via
+                    default argument).
+                _start: Upload start timestamp (bound at definition time).
+                _state: Mutable two-element list ``[last_bytes, last_tick]``
+                    shared between invocations to compute instantaneous speed.
+
+            Returns:
+                None
+            """
+            now = time.time()
+            tick_delta = now - _state[1]
+            elapsed = now - _start
+            last_bytes = _state[0]
+            speed = (
+                (current - last_bytes) / tick_delta
+                if tick_delta > 0
+                else (current / elapsed if elapsed > 0 else 0.0)
+            )
+            _state[0] = float(current)
+            _state[1] = now
+            pct = current * 100.0 / total if total > 0 else 0.0
+            eta = (total - current) / speed if speed > 0 and total > current else 0.0
+            current_entry["progress_pct"] = pct
+            current_entry["current_bytes"] = float(current)
+            current_entry["total_bytes"] = float(total)
+            current_entry["speed"] = speed
+            current_entry["eta"] = eta
+            current_entry["elapsed"] = elapsed
+            await _refresh_panel(_idx)
+
+        try:
+            _item_link: str = ""
+            if dest == "gd":
+                # Determine the Drive parent folder for this file.
+                rel_dir = "/".join(rel.split("/")[:-1])
+                parent_id = await _ensure_drive_path(rel_dir)
+                file_name_only = file_abs.name
+
+                gd_result = await upload_to_drive(
+                    file_path=file_abs,
+                    file_name=file_name_only,
+                    folder_id=parent_id or None,
+                    progress_callback=_file_progress,
+                )
+                _item_link = gd_result.get("webViewLink", "") or ""
+
+            else:
+                # ── Telegram send ───────────────────────────────────────────
+                safe_rel = file_abs.name
+                caption = f"📤 **{rel}**"
+                media_type = (
+                    _detect_tg_media_type(file_abs) if UPLOAD_MODE == "smart" else "document"
+                )
+
+                # Probe metadata and extract thumbnail for video/audio sends.
+                try:
+                    _f_probe = await ffprobe_metadata(str(file_abs))
+                except Exception:
+                    logger.warning("ffprobe failed for '%s'; skipping metadata.", rel)
+                    _f_probe = {
+                        "duration": None,
+                        "width": None,
+                        "height": None,
+                        "title": None,
+                        "performer": None,
+                    }
+                _f_vthumb: str | None = None
+                if media_type == "video":
+                    try:
+                        _f_vthumb = await extract_video_thumbnail(str(file_abs))
+                    except Exception:
+                        logger.warning("Thumbnail extraction failed for '%s'.", rel)
+                _bound_dur: int = _f_probe["duration"] if _f_probe["duration"] is not None else 0
+                _bound_w: int = _f_probe["width"] if _f_probe["width"] is not None else 0
+                _bound_h: int = _f_probe["height"] if _f_probe["height"] is not None else 0
+                _bound_perf: str | None = _f_probe["performer"]
+                _bound_trk: str | None = _f_probe["title"]
+
+                _bound_abs = file_abs
+                _bound_rel = safe_rel
+                _bound_cap = caption
+
+                async def _send_tg(
+                    mt: str,
+                    _fabs: Path = _bound_abs,
+                    _frel: str = _bound_rel,
+                    _fcap: str = _bound_cap,
+                    _fdur: int = _bound_dur,
+                    _fw: int = _bound_w,
+                    _fh: int = _bound_h,
+                    _fperf: str | None = _bound_perf,
+                    _ftrk: str | None = _bound_trk,
+                    _fthumb: str | None = _f_vthumb,
+                ) -> Message | None:
+                    """Sends a file to Telegram using the appropriate send method.
+
+                    Falls back to ``send_document`` when the primary typed send
+                    fails for any reason.
+
+                    Args:
+                        mt: Media type string — ``"video"``, ``"audio"``,
+                            ``"photo"``, or ``"document"``.
+                        _fabs: Absolute file path (bound at definition time).
+                        _frel: Safe relative path used as filename (bound at
+                            definition time).
+                        _fcap: Message caption (bound at definition time).
+                        _fdur: Duration in seconds (bound at definition time).
+                        _fw: Video width in pixels (bound at definition time).
+                        _fh: Video height in pixels (bound at definition time).
+                        _fperf: Performer / artist tag (bound at definition time).
+                        _ftrk: Track title tag (bound at definition time).
+                        _fthumb: Thumbnail file path (bound at definition time).
+
+                    Returns:
+                        The sent Pyrogram ``Message`` object.
+                    """
+                    match mt:
+                        case "video":
+                            return await client.send_video(
+                                chat_id=chat_id,
+                                video=str(_fabs),
+                                file_name=_frel,
+                                caption=_fcap,
+                                duration=_fdur,
+                                width=_fw,
+                                height=_fh,
+                                supports_streaming=True,
+                                thumb=_fthumb,  # pyright: ignore[reportArgumentType]
+                                progress=_file_progress,
+                            )
+                        case "audio":
+                            return await client.send_audio(
+                                chat_id=chat_id,
+                                audio=str(_fabs),
+                                file_name=_frel,
+                                caption=_fcap,
+                                duration=_fdur,
+                                performer=_fperf,  # pyright: ignore[reportArgumentType]
+                                title=_ftrk,  # pyright: ignore[reportArgumentType]
+                                progress=_file_progress,
+                            )
+                        case "photo":
+                            return await client.send_photo(
+                                chat_id=chat_id,
+                                photo=str(_fabs),
+                                caption=_fcap,
+                                progress=_file_progress,
+                            )
+                        case _:
+                            return await client.send_document(
+                                chat_id=chat_id,
+                                document=str(_fabs),
+                                file_name=_frel,
+                                caption=_fcap,
+                                progress=_file_progress,
+                            )
+
+                _tg_sent: Message | None = None
+                _fw_attempts: int = 0
+                try:
+                    while True:
+                        try:
+                            try:
+                                _tg_sent = await _send_tg(media_type)
+                            except FloodWait:
+                                raise
+                            except Exception:
+                                if media_type != "document":
+                                    _tg_sent = await _send_tg("document")
+                                else:
+                                    raise
+                            break
+                        except FloodWait as fw:
+                            _fw_attempts += 1
+                            if _fw_attempts > _FLOODWAIT_MAX_RETRIES:
+                                raise
+                            _fw_secs: int = fw.value if isinstance(fw.value, int) else 0
+                            current_entry["status"] = "waiting"
+                            current_entry["error_msg"] = (
+                                f"FloodWait — retrying in {_fw_secs}s"
+                                f" ({_fw_attempts}/{_FLOODWAIT_MAX_RETRIES})"
+                            )
+                            await _refresh_panel(file_idx, force=True)
+                            await asyncio.sleep(_fw_secs)
+                            current_entry["status"] = "uploading"
+                            current_entry["error_msg"] = ""
+                finally:
+                    if _f_vthumb is not None:
+                        await cleanup_file(Path(_f_vthumb), logger)
+                _item_link = _tg_message_link(chat_id, _tg_sent.id) if _tg_sent else ""
+
+            total_bytes_done += file_size.st_size
+            current_entry["status"] = "complete"
+            current_entry["progress_pct"] = 100.0
+            success_count += 1
+            success_items.append((rel, _item_link))
+            if file_idx == total_files - 1:
+                await _refresh_panel(file_idx, force=True)
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as file_exc:
+            logger.error("Failed to upload '%s': %s", rel, file_exc, exc_info=True)
+            current_entry["status"] = "error"
+            current_entry["error_msg"] = str(file_exc)[:120]
+            failed_rels.append((rel, str(file_exc)[:120]))
+            await _refresh_panel(file_idx, force=True)
+
+    # ── Post-upload: set Drive permission once on root ───────────────────────
+    if dest == "gd" and GDRIVE_FOLDER_ID:
+        try:
+            await set_public_permission(GDRIVE_FOLDER_ID)
+        except Exception as perm_exc:
+            logger.warning("Could not set public permission on root folder: %s", perm_exc)
+
+    # ── Final summary message ────────────────────────────────────────────────
+    elapsed_total = time.time() - folder_start
+    if not failed_rels:
+        summary_header = "✅ **Folder upload complete!**"
+    else:
+        summary_header = "⚠️ **Folder upload finished with errors.**"
+    lines: list[str] = [
+        summary_header,
+        "",
+        f"📁 **Folder:** `{folder_path.name}`",
+        f"✅ **Uploaded:** {success_count}/{total_files} files",
+        f"📦 **Total size:** {format_size(total_bytes_done)}",
+        f"⏱ **Time:** {format_duration(elapsed_total, style='compact')}",
+    ]
+    if dest == "gd" and root_drive_id:
+        lines.append(f"📂 **Drive folder:** `{folder_path.name}` — ID: `{root_drive_id}`")
+    if dest == "tg" and success_items:
+        lines.append("")
+        for n, (item_rel, item_link) in enumerate(success_items, start=1):
+            if item_link:
+                lines.append(f"{n}. [{item_rel}]({item_link})")
+            else:
+                lines.append(f"{n}. `{item_rel}`")
+    if failed_rels:
+        lines.append(f"\n❌ **Failed ({len(failed_rels)}):**")
+        for n, (fr_rel, fr_err) in enumerate(failed_rels, start=1):
+            lines.append(f"{n}. `{fr_rel}` — {fr_err}")
+    await status_msg.delete()
+    await message.reply_text("\n".join(lines))
+
+
+def _collect_all_subdirs(folder_path: Path) -> list[str]:
+    """Collects all sub-directory relative paths within a directory tree.
+
+    Traverses the tree depth-first alphabetically.  Symbolic links are
+    skipped to prevent loops.
+
+    Args:
+        folder_path: Root directory to walk.
+
+    Returns:
+        A list of relative Posix-style directory paths (no trailing slash),
+        e.g. ``["subdir", "subdir/nested"]``.
+    """
+    results: list[str] = []
+
+    def _walk(current: Path, rel_prefix: str) -> None:
+        try:
+            entries = sorted(current.iterdir(), key=_natural_sort_key)
+        except PermissionError:
+            return
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                rel = f"{rel_prefix}{entry.name}"
+                results.append(rel)
+                _walk(entry, f"{rel}/")
+
+    _walk(folder_path, "")
+    return results
+
+
 def get_active_upload_ids(chat_id: int) -> list[str]:
     """Returns a list of active upload IDs for the given chat.
 
@@ -255,11 +822,11 @@ async def cancel_upload(chat_id: int, upload_id: str) -> bool:
     "upload",
     category="Media",
     description=(
-        "Upload a file to Telegram (default) or Google Drive with -gd flag. "
-        "Supports reply to file, local path in downloads/, or URL."
+        "Upload a file or folder to Telegram (default) or Google Drive with -gd flag. "
+        "Supports reply to file, local path/folder in downloads/, or URL."
     ),
     plugin="upload",
-    usage="[-gd|-tg] [reply to file | <path in downloads/> | <https://url>]",
+    usage="[-gd|-tg] [reply to file | <path in downloads/> | <folder in downloads/> | <https://url>]",
     extra_filters=admin_filter,
 )
 async def upload_command(client: Client, message: SafeMessage) -> None:
@@ -295,9 +862,11 @@ async def upload_command(client: Client, message: SafeMessage) -> None:
         await message.reply_text(
             "**Usage:**\n"
             "• Reply to a file with `/upload` → uploads to Telegram\n"
-            "• `/upload downloads/filename.ext` → uploads to Telegram\n"
+            "• `/upload downloads/filename.ext` → uploads file to Telegram\n"
+            "• `/upload downloads/folder_name` → uploads folder contents to Telegram\n"
             "• `/upload https://example.com/file.zip` → downloads then uploads to Telegram\n"
             "• `/upload -gd` _(with any of the above)_ → uploads to Google Drive\n"
+            "• `/upload -gd downloads/folder_name` → mirrors folder tree to Google Drive\n"
             "• `/upload -tg` _(with any of the above)_ → uploads to Telegram (explicit)\n"
         )
         return
@@ -350,7 +919,6 @@ async def _run_upload(
     temp_downloaded: bool = False
     gid: str | None = None
     op_start: float = time.time()
-    _cancel_footer = f"_Use `/cancel {upload_id}` to stop_"
 
     status_entry: StatusEntry = {
         "id": upload_id,
@@ -414,9 +982,7 @@ async def _run_upload(
         status_entry["speed"] = speed
         status_entry["eta"] = eta
         status_entry["elapsed"] = elapsed
-        await status_msg.edit_text(
-            build_panel_text([status_entry], _STATUS_HEADER) + f"\n\n{_cancel_footer}"
-        )
+        await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
 
     try:
         # ── Determine file source ───────────────────────────────────────────
@@ -431,9 +997,7 @@ async def _run_upload(
             dest_path = str(_DOWNLOADS_DIR / file_name)
 
             status_entry["status"] = "downloading"
-            await status_msg.edit_text(
-                build_panel_text([status_entry], _STATUS_HEADER) + f"\n\n{_cancel_footer}"
-            )
+            await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
             downloaded = await reply.download(file_name=dest_path, progress=_tg_dl_progress)
             file_path = Path(str(downloaded))
             temp_downloaded = True
@@ -477,9 +1041,7 @@ async def _run_upload(
 
                     status_entry["filename"] = file_name or path_arg.split("/")[-1]
                     status_entry["status"] = "downloading"
-                    await status_msg.edit_text(
-                        build_panel_text([status_entry], _STATUS_HEADER) + f"\n\n{_cancel_footer}"
-                    )
+                    await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
 
                     last_poll_status: Aria2Status = {}  # type: ignore[assignment]
                     aria2_state: str = ""
@@ -524,7 +1086,6 @@ async def _run_upload(
                                 status_entry["elapsed"] = elapsed_url
                                 await status_msg.edit_text(
                                     build_panel_text([status_entry], _STATUS_HEADER)
-                                    + f"\n\n{_cancel_footer}"
                                 )
 
                         await asyncio.sleep(_URL_POLL_INTERVAL_SECONDS)
@@ -575,6 +1136,19 @@ async def _run_upload(
                     )
                     return
 
+                # ── Folder branch ─────────────────────────────────────────────
+                is_dir = await asyncio.to_thread(requested.is_dir)
+                if is_dir:
+                    await _upload_folder(
+                        client,
+                        message,
+                        upload_id,
+                        status_msg,
+                        requested,
+                        dest,
+                    )
+                    return
+
                 if not await is_file(requested):
                     await status_msg.edit_text(f"❌ **File not found:** `{path_arg}`")
                     return
@@ -600,9 +1174,7 @@ async def _run_upload(
             status_entry["speed"] = 0.0
             status_entry["eta"] = 0.0
             status_entry["elapsed"] = 0.0
-            await status_msg.edit_text(
-                build_panel_text([status_entry], _STATUS_HEADER) + f"\n\n{_cancel_footer}"
-            )
+            await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
 
             async def _gd_progress(current: int, total: int) -> None:
                 """Updates the status panel during a Google Drive upload.
@@ -641,9 +1213,7 @@ async def _run_upload(
                 status_entry["speed"] = speed
                 status_entry["eta"] = eta
                 status_entry["elapsed"] = gd_elapsed
-                await status_msg.edit_text(
-                    build_panel_text([status_entry], _STATUS_HEADER) + f"\n\n{_cancel_footer}"
-                )
+                await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
 
             result: DriveFileResult = await upload_to_drive(
                 file_path=file_path,
@@ -661,17 +1231,23 @@ async def _run_upload(
             await set_public_permission(result["id"])
 
             size_bytes = int(result.get("size") or 0)
-            link = result.get("webViewLink", "")
+            gd_link = result.get("webViewLink", "") or ""
+            gd_name = result.get("name") or file_name
             elapsed_total = time.time() - gd_start
             success_lines = [
                 "✅ **Uploaded to Google Drive!**",
                 "",
-                f"📄 **File:** `{result['name']}`",
-                f"📦 **Size:** {format_size(size_bytes)}",
-                f"⏱ **Time:** {format_duration(elapsed_total, style='compact')}",
-                f"🔗 **Link:** {link}",
             ]
-            await status_msg.edit_text("\n".join(success_lines))
+            if size_bytes > 0:
+                success_lines.append(f"📦 **Size:** {format_size(float(size_bytes))}")
+            success_lines.append(f"⏱ **Time:** {format_duration(elapsed_total, style='compact')}")
+            success_lines.append("")
+            if gd_link:
+                success_lines.append(f"1. [{gd_name}]({gd_link})")
+            else:
+                success_lines.append(f"1. `{gd_name}`")
+            await status_msg.delete()
+            await message.reply_text("\n".join(success_lines))
 
         else:
             # ── Telegram ──────────────────────────────────────────────────────
@@ -687,9 +1263,7 @@ async def _run_upload(
             status_entry["speed"] = 0.0
             status_entry["eta"] = 0.0
             status_entry["elapsed"] = 0.0
-            await status_msg.edit_text(
-                build_panel_text([status_entry], _STATUS_HEADER) + f"\n\n{_cancel_footer}"
-            )
+            await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
 
             async def _tg_up_progress(current: int, total: int) -> None:
                 """Updates the status panel during a Telegram upload.
@@ -728,94 +1302,170 @@ async def _run_upload(
                 status_entry["speed"] = speed
                 status_entry["eta"] = eta
                 status_entry["elapsed"] = tg_elapsed
-                await status_msg.edit_text(
-                    build_panel_text([status_entry], _STATUS_HEADER) + f"\n\n{_cancel_footer}"
-                )
+                await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
 
             safe_name = file_name.replace("/", "_")
             caption = f"📤 **{safe_name}**"
             media_type = _detect_tg_media_type(file_path) if UPLOAD_MODE == "smart" else "document"
 
-            match media_type:
-                case "video":
+            # Probe for metadata and extract a thumbnail for video sends.
+            try:
+                _probe = await ffprobe_metadata(str(file_path))
+            except Exception:
+                logger.warning("ffprobe failed for '%s'; proceeding without metadata.", safe_name)
+                _probe = {
+                    "duration": None,
+                    "width": None,
+                    "height": None,
+                    "title": None,
+                    "performer": None,
+                }
+            _tg_thumb: str | None = None
+            if media_type == "video":
+                try:
+                    _tg_thumb = await extract_video_thumbnail(str(file_path))
+                except Exception:
+                    logger.warning("Thumbnail extraction failed for '%s'.", safe_name)
+            _dur: int = _probe["duration"] if _probe["duration"] is not None else 0
+            _w: int = _probe["width"] if _probe["width"] is not None else 0
+            _h: int = _probe["height"] if _probe["height"] is not None else 0
+            _perf: str | None = _probe["performer"]
+            _trk: str | None = _probe["title"]
+
+            _tg_up_sent: Message | None = None
+            _fw_up_attempts: int = 0
+            try:
+                while True:
                     try:
-                        await client.send_video(
-                            chat_id=chat_id,
-                            video=str(file_path),
-                            file_name=safe_name,
-                            caption=caption,
-                            reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
-                            progress=_tg_up_progress,
+                        match media_type:
+                            case "video":
+                                try:
+                                    _tg_up_sent = await client.send_video(
+                                        chat_id=chat_id,
+                                        video=str(file_path),
+                                        file_name=safe_name,
+                                        caption=caption,
+                                        duration=_dur,
+                                        width=_w,
+                                        height=_h,
+                                        supports_streaming=True,
+                                        thumb=_tg_thumb,  # pyright: ignore[reportArgumentType]
+                                        reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
+                                        progress=_tg_up_progress,
+                                    )
+                                except FloodWait:
+                                    raise
+                                except Exception:
+                                    _tg_up_sent = await client.send_video(
+                                        chat_id=chat_id,
+                                        video=str(file_path),
+                                        file_name=safe_name,
+                                        caption=caption,
+                                        duration=_dur,
+                                        width=_w,
+                                        height=_h,
+                                        supports_streaming=True,
+                                        thumb=_tg_thumb,  # pyright: ignore[reportArgumentType]
+                                        progress=_tg_up_progress,
+                                    )
+                            case "audio":
+                                try:
+                                    _tg_up_sent = await client.send_audio(
+                                        chat_id=chat_id,
+                                        audio=str(file_path),
+                                        file_name=safe_name,
+                                        caption=caption,
+                                        duration=_dur,
+                                        performer=_perf,  # pyright: ignore[reportArgumentType]
+                                        title=_trk,  # pyright: ignore[reportArgumentType]
+                                        reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
+                                        progress=_tg_up_progress,
+                                    )
+                                except FloodWait:
+                                    raise
+                                except Exception:
+                                    _tg_up_sent = await client.send_audio(
+                                        chat_id=chat_id,
+                                        audio=str(file_path),
+                                        file_name=safe_name,
+                                        caption=caption,
+                                        duration=_dur,
+                                        performer=_perf,  # pyright: ignore[reportArgumentType]
+                                        title=_trk,  # pyright: ignore[reportArgumentType]
+                                        progress=_tg_up_progress,
+                                    )
+                            case "photo":
+                                try:
+                                    _tg_up_sent = await client.send_photo(
+                                        chat_id=chat_id,
+                                        photo=str(file_path),
+                                        caption=caption,
+                                        reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
+                                        progress=_tg_up_progress,
+                                    )
+                                except FloodWait:
+                                    raise
+                                except Exception:
+                                    _tg_up_sent = await client.send_photo(
+                                        chat_id=chat_id,
+                                        photo=str(file_path),
+                                        caption=caption,
+                                        progress=_tg_up_progress,
+                                    )
+                            case _:
+                                try:
+                                    _tg_up_sent = await client.send_document(
+                                        chat_id=chat_id,
+                                        document=str(file_path),
+                                        file_name=safe_name,
+                                        caption=caption,
+                                        reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
+                                        progress=_tg_up_progress,
+                                    )
+                                except FloodWait:
+                                    raise
+                                except Exception:
+                                    _tg_up_sent = await client.send_document(
+                                        chat_id=chat_id,
+                                        document=str(file_path),
+                                        file_name=safe_name,
+                                        caption=caption,
+                                        progress=_tg_up_progress,
+                                    )
+                        break
+                    except FloodWait as fw:
+                        _fw_up_attempts += 1
+                        if _fw_up_attempts > _FLOODWAIT_MAX_RETRIES:
+                            raise
+                        _fw_up_secs: int = fw.value if isinstance(fw.value, int) else 0
+                        await status_msg.edit_text(
+                            f"⏳ **FloodWait — retrying in {_fw_up_secs}s"
+                            f" (attempt {_fw_up_attempts}/{_FLOODWAIT_MAX_RETRIES})…**"
                         )
-                    except Exception:
-                        await client.send_video(
-                            chat_id=chat_id,
-                            video=str(file_path),
-                            file_name=safe_name,
-                            caption=caption,
-                            progress=_tg_up_progress,
-                        )
-                case "audio":
-                    try:
-                        await client.send_audio(
-                            chat_id=chat_id,
-                            audio=str(file_path),
-                            file_name=safe_name,
-                            caption=caption,
-                            reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
-                            progress=_tg_up_progress,
-                        )
-                    except Exception:
-                        await client.send_audio(
-                            chat_id=chat_id,
-                            audio=str(file_path),
-                            file_name=safe_name,
-                            caption=caption,
-                            progress=_tg_up_progress,
-                        )
-                case "photo":
-                    try:
-                        await client.send_photo(
-                            chat_id=chat_id,
-                            photo=str(file_path),
-                            caption=caption,
-                            reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
-                            progress=_tg_up_progress,
-                        )
-                    except Exception:
-                        await client.send_photo(
-                            chat_id=chat_id,
-                            photo=str(file_path),
-                            caption=caption,
-                            progress=_tg_up_progress,
-                        )
-                case _:
-                    try:
-                        await client.send_document(
-                            chat_id=chat_id,
-                            document=str(file_path),
-                            file_name=safe_name,
-                            caption=caption,
-                            reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
-                            progress=_tg_up_progress,
-                        )
-                    except Exception:
-                        await client.send_document(
-                            chat_id=chat_id,
-                            document=str(file_path),
-                            file_name=safe_name,
-                            caption=caption,
-                            progress=_tg_up_progress,
-                        )
+                        await asyncio.sleep(_fw_up_secs)
+                        status_entry["status"] = "uploading"
+                        await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
+            finally:
+                if _tg_thumb is not None:
+                    await cleanup_file(Path(_tg_thumb), logger)
 
             elapsed_total = time.time() - tg_up_start
+            tg_link = _tg_message_link(chat_id, _tg_up_sent.id) if _tg_up_sent else ""
+            up_size = int(status_entry["total_bytes"])
             success_lines = [
                 "✅ **Uploaded to Telegram!**",
                 "",
-                f"📄 **File:** `{safe_name}`",
-                f"⏱ **Time:** {format_duration(elapsed_total, style='compact')}",
             ]
-            await status_msg.edit_text("\n".join(success_lines))
+            if up_size > 0:
+                success_lines.append(f"📦 **Size:** {format_size(float(up_size))}")
+            success_lines.append(f"⏱ **Time:** {format_duration(elapsed_total, style='compact')}")
+            success_lines.append("")
+            if tg_link:
+                success_lines.append(f"1. [{safe_name}]({tg_link})")
+            else:
+                success_lines.append(f"1. `{safe_name}`")
+            await status_msg.delete()
+            await message.reply_text("\n".join(success_lines))
 
     except asyncio.CancelledError:
         # Best-effort cleanup for URL downloads still in progress.
@@ -826,9 +1476,11 @@ async def _run_upload(
                 pass
         # Signal the Drive upload coroutine to abort after its current chunk.
         cancel_event.set()
-        await status_msg.edit_text("🚫 **Upload cancelled.**")
-        await asyncio.sleep(1)
-        await status_msg.delete()
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+        await message.reply_text("🚫 **Upload cancelled.**")
         # Do not re-raise — let the finally block run cleanly.
     except Exception as exc:
         logger.error("Unexpected upload error: %s", exc, exc_info=True)

@@ -75,8 +75,26 @@ async def _find_file_by_extensions(
     return None
 
 
-async def _ffprobe_metadata(file_path: str) -> dict[str, int | None]:
-    """Extracts duration, width, and height from a media file via ffprobe.
+class MediaMetadata(TypedDict):
+    """Metadata returned by :func:`ffprobe_metadata`.
+
+    Attributes:
+        duration: Duration in seconds, or ``None`` when unavailable.
+        width: Video frame width in pixels, or ``None`` for audio-only files.
+        height: Video frame height in pixels, or ``None`` for audio-only files.
+        title: Title tag from the container metadata, or ``None``.
+        performer: Artist / performer tag, or ``None``.
+    """
+
+    duration: int | None
+    width: int | None
+    height: int | None
+    title: str | None
+    performer: str | None
+
+
+async def ffprobe_metadata(file_path: str) -> MediaMetadata:
+    """Extracts duration, dimensions, and audio tags from a media file via ffprobe.
 
     Uses ``shutil.which`` to detect ffprobe at runtime; returns all ``None``
     values gracefully when ffprobe is unavailable or the probe fails.
@@ -85,13 +103,16 @@ async def _ffprobe_metadata(file_path: str) -> dict[str, int | None]:
         file_path: Absolute path to the media file to probe.
 
     Returns:
-        Dict with ``"duration"``, ``"width"``, and ``"height"`` keys; each
-        value is an ``int`` when successfully extracted, or ``None`` otherwise.
+        A :class:`MediaMetadata` dict with ``"duration"``, ``"width"``,
+        ``"height"``, ``"title"``, and ``"performer"`` keys; each value is
+        ``None`` when not available or on any probe failure.
     """
-    result: dict[str, int | None] = {
+    result: MediaMetadata = {
         "duration": None,
         "width": None,
         "height": None,
+        "title": None,
+        "performer": None,
     }
     ffprobe_bin = await asyncio.to_thread(shutil.which, "ffprobe")
     if not ffprobe_bin:
@@ -128,6 +149,19 @@ async def _ffprobe_metadata(file_path: str) -> dict[str, int | None]:
                     result["duration"] = int(float(dur_str))
                 except ValueError:
                     pass
+            tags = fmt.get("tags")
+            if isinstance(tags, dict):
+                raw_title = tags.get("title") or tags.get("TITLE")
+                if isinstance(raw_title, str) and raw_title.strip():
+                    result["title"] = raw_title.strip()
+                raw_artist = (
+                    tags.get("artist")
+                    or tags.get("ARTIST")
+                    or tags.get("album_artist")
+                    or tags.get("ALBUM_ARTIST")
+                )
+                if isinstance(raw_artist, str) and raw_artist.strip():
+                    result["performer"] = raw_artist.strip()
         streams = data.get("streams")
         if isinstance(streams, list):
             for stream in streams:
@@ -155,7 +189,7 @@ async def _ffprobe_metadata(file_path: str) -> dict[str, int | None]:
     return result
 
 
-async def _process_thumbnail(media_path: str) -> str | None:
+async def process_thumbnail(media_path: str) -> str | None:
     """Locates the yt-dlp thumbnail alongside a media file and returns a path
     suitable for Telegram's ``thumb=`` parameter.
 
@@ -253,6 +287,65 @@ async def _process_thumbnail(media_path: str) -> str | None:
             pass
 
     return await _validated(thumb_dst)
+
+
+async def extract_video_thumbnail(media_path: str) -> str | None:
+    """Extracts a thumbnail from a video file using ffmpeg.
+
+    Seeks to the 1-second mark and captures one video frame, scaled to fit
+    within 320 x 320 pixels while preserving the original aspect ratio.  The
+    result is written as ``{stem}_thumb.jpg`` alongside the source file.
+
+    Falls back gracefully (returns ``None``) when ffmpeg is unavailable, when
+    the output path escapes ``_DOWNLOADS_DIR``, or when ffmpeg exits non-zero.
+    The caller is responsible for deleting the returned thumbnail file after use.
+
+    Args:
+        media_path: Absolute path to the video file.
+
+    Returns:
+        Absolute path to the generated JPEG thumbnail, or ``None`` on failure.
+    """
+    ffmpeg_bin = await asyncio.to_thread(shutil.which, "ffmpeg")
+    if not ffmpeg_bin:
+        return None
+
+    base = os.path.splitext(media_path)[0]
+    thumb_dst = base + "_thumb.jpg"
+    resolved_dst = Path(thumb_dst).resolve()
+    if not str(resolved_dst).startswith(str(_DOWNLOADS_DIR)):
+        return None
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_bin,
+            "-y",
+            "-ss",
+            "1",
+            "-i",
+            media_path,
+            "-vf",
+            "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
+            "-vframes",
+            "1",
+            str(resolved_dst),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=30)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return None
+        if proc.returncode != 0:
+            return None
+    except OSError:
+        return None
+
+    if not await file_exists(str(resolved_dst)):
+        return None
+    return str(resolved_dst)
 
 
 class _DownloadResultOptional(TypedDict, total=False):
@@ -665,7 +758,7 @@ async def _download_thumbnail_for_info(
     """Downloads the thumbnail URL from a yt-dlp info dict to disk.
 
     Saves the image as ``{media_base_path}.jpg`` so that
-    :func:`_process_thumbnail` can locate and process it.  Skips silently
+    :func:`process_thumbnail` can locate and process it.  Skips silently
     when no thumbnail URL is present or when the URL fails validation.
 
     Args:
@@ -803,7 +896,7 @@ async def postprocess_aria2_download(
 
     base_path = os.path.splitext(str(resolved))[0]
     await _download_thumbnail_for_info(info, base_path)
-    thumbnail_path = await _process_thumbnail(str(resolved))
+    thumbnail_path = await process_thumbnail(str(resolved))
 
     title = str(info.get("title", "Unknown Media"))
     ext = os.path.splitext(str(resolved))[1].lstrip(".")
@@ -816,7 +909,7 @@ async def postprocess_aria2_download(
     height: int | None = raw_height if isinstance(raw_height, int) else None
 
     if duration is None or width is None or height is None:
-        probe = await _ffprobe_metadata(str(resolved))
+        probe = await ffprobe_metadata(str(resolved))
         if duration is None:
             duration = probe["duration"]
         if width is None:
@@ -1014,7 +1107,7 @@ async def download_video(
 
     # Fill any remaining gaps with ffprobe.
     if duration is None or width is None or height is None:
-        probe = await _ffprobe_metadata(str(resolved))
+        probe = await ffprobe_metadata(str(resolved))
         if duration is None:
             duration = probe["duration"]
         if width is None:
@@ -1041,7 +1134,7 @@ async def download_video(
     track_title: str | None = str(raw_track) if isinstance(raw_track, str) else title
 
     # Locate + convert the yt-dlp-written thumbnail.
-    thumbnail_path = await _process_thumbnail(str(resolved))
+    thumbnail_path = await process_thumbnail(str(resolved))
 
     result: DownloadResult = {
         "file_path": str(resolved),

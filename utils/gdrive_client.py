@@ -539,6 +539,61 @@ async def list_drive_folder(
     return items, (str(next_token_obj) if isinstance(next_token_obj, str) else None)
 
 
+async def create_drive_folder(
+    folder_name: str,
+    parent_folder_id: str | None = None,
+) -> str:
+    """Creates a folder on Google Drive and returns its Drive ID.
+
+    Uses the Drive v3 ``files.create`` endpoint with
+    ``mimeType = "application/vnd.google-apps.folder"``.  The folder is
+    placed inside ``parent_folder_id`` when provided, otherwise it is created
+    inside the ``GDRIVE_FOLDER_ID`` configured in ``config.toml``, and falls
+    back to the Drive root when neither is set.
+
+    Args:
+        folder_name: Display name for the new folder.
+        parent_folder_id: Drive ID of the parent folder.  Defaults to
+            ``GDRIVE_FOLDER_ID`` from config when ``None``.
+
+    Returns:
+        The Drive ID string of the newly created folder.
+
+    Raises:
+        RuntimeError: When Google Drive is not configured or the API responds
+            with a non-200/201 status code.
+    """
+    from core.config import GDRIVE_FOLDER_ID as _GDRIVE_FOLDER_ID
+
+    resolved_parent: str | None = parent_folder_id or _GDRIVE_FOLDER_ID
+    metadata: dict[str, object] = {
+        "name": folder_name,
+        "mimeType": "application/vnd.google-apps.folder",
+    }
+    if resolved_parent:
+        metadata["parents"] = [resolved_parent]
+
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        token = await _get_access_token(session)
+        async with session.post(
+            _DRIVE_FILES_URL,
+            params={
+                "supportsAllDrives": "true",
+                "fields": "id",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+            json=metadata,
+        ) as resp:
+            if resp.status not in (200, 201):
+                body = await resp.text()
+                raise RuntimeError(
+                    f"Failed to create Drive folder '{folder_name}': {resp.status} {body[:300]}"
+                )
+            result: dict[str, str] = await resp.json()  # type: ignore[assignment]
+            return result["id"]
+
+
 async def delete_drive_file(file_id: str) -> tuple[str, str]:
     """Fetches metadata for and then permanently deletes a Google Drive file or folder.
 
@@ -577,9 +632,7 @@ async def delete_drive_file(file_id: str) -> tuple[str, str]:
             if meta_resp.status == 404:
                 raise FileNotFoundError(f"No file with ID '{file_id}' found in Drive.")
             if meta_resp.status == 403:
-                raise PermissionError(
-                    f"Insufficient permissions to access file '{file_id}'."
-                )
+                raise PermissionError(f"Insufficient permissions to access file '{file_id}'.")
             if meta_resp.status != 200:
                 body = await meta_resp.text()
                 raise RuntimeError(
@@ -599,13 +652,9 @@ async def delete_drive_file(file_id: str) -> tuple[str, str]:
             if del_resp.status == 404:
                 raise FileNotFoundError(f"No file with ID '{file_id}' found in Drive.")
             if del_resp.status == 403:
-                raise PermissionError(
-                    f"Insufficient permissions to delete file '{file_id}'."
-                )
+                raise PermissionError(f"Insufficient permissions to delete file '{file_id}'.")
             if del_resp.status != 204:
                 body = await del_resp.text()
-                raise RuntimeError(
-                    f"Drive delete failed ({del_resp.status}): {body[:300]}"
-                )
+                raise RuntimeError(f"Drive delete failed ({del_resp.status}): {body[:300]}")
 
     return name, size_str
