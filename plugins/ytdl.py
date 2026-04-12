@@ -809,6 +809,8 @@ async def _execute_download(
         "eta": 0.0,
         "elapsed": 0.0,
         "error_msg": "",
+        "bt_seeders": 0,
+        "bt_leechers": 0,
     }
 
     try:

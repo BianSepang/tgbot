@@ -15,6 +15,8 @@ from utils.aria2_client import (
     ChatDownloadState,
     DownloadEntry,
     add_uri,
+    bt_name_from_aria2,
+    dirpath_from_aria2,
     filename_from_aria2,
     filepath_from_aria2,
     get_chat_state,
@@ -66,6 +68,8 @@ def _entry_to_status(entry: DownloadEntry) -> StatusEntry:
         eta=eta,
         elapsed=elapsed,
         error_msg=entry["error_msg"],
+        bt_seeders=entry["bt_seeders"],
+        bt_leechers=entry["bt_leechers"],
     )
 
 
@@ -153,9 +157,25 @@ async def _monitor_download(
                     return  # Removed externally (e.g. /cancel).
 
                 # Update filename once aria2c allocates the file.
-                new_name = filename_from_aria2(status)
-                if new_name and new_name != "download":
-                    entry["filename"] = new_name
+                # Prefer the BT torrent name over the generic filename.
+                bt_name = bt_name_from_aria2(status)
+                if bt_name:
+                    display_name = bt_name
+                else:
+                    new_name = filename_from_aria2(status)
+                    display_name = new_name if new_name and new_name != "download" else ""
+
+                if display_name:
+                    entry["filename"] = display_name
+
+                # Populate BT peer counts (0 for non-BT downloads).
+                num_seeders_raw = status.get("numSeeders", "")
+                connections_raw = status.get("connections", "")
+                if num_seeders_raw or connections_raw:
+                    s = int(num_seeders_raw) if num_seeders_raw else 0
+                    c = int(connections_raw) if connections_raw else 0
+                    entry["bt_seeders"] = s
+                    entry["bt_leechers"] = max(0, c - s)
 
                 total = int(status.get("totalLength", 0))
                 completed = int(status.get("completedLength", 0))
@@ -174,8 +194,9 @@ async def _monitor_download(
                         entry["status"] = "downloading"
                     case "paused":
                         entry["status"] = "downloading"
-                    case "complete":
+                    case "complete" | "seeding":
                         entry["status"] = "complete"
+                        entry["progress_pct"] = 100.0
                     case "error":
                         err_msg = (
                             str(status.get("errorMessage", ""))
@@ -189,7 +210,45 @@ async def _monitor_download(
                 await _refresh_status_message(client, chat_id, state)
 
             # Terminal states — break out of the poll loop.
-            if aria2_status in {"complete", "error", "removed"}:
+            # Exception: when aria2 reports "complete" for a magnet metadata-fetch
+            # it immediately spawns a new GID for the actual content download,
+            # listed in the `followedBy` array.  In that case we pivot to the new
+            # GID and keep monitoring rather than treating the metadata-fetch as a
+            # successful download.
+            if aria2_status in {"complete", "seeding", "error", "removed"}:
+                followed_by: list[str] = status.get("followedBy", [])  # type: ignore[assignment]
+                if aria2_status == "complete" and followed_by:
+                    new_gid = followed_by[0]
+                    logger.info(
+                        "[%s] metadata-fetch complete; pivoting to content GID %s",
+                        gid,
+                        new_gid,
+                    )
+                    async with state.lock:
+                        entry = state.entries.pop(gid, None)
+                        task_handle = state.tasks.pop(gid, None)
+                        if entry is None:
+                            return  # Cancelled externally during pivot.
+                        # Re-key the entry under the new GID and reset progress.
+                        entry["gid"] = new_gid
+                        entry["status"] = "pending"
+                        entry["filename"] = "⏳ Fetching metadata…"
+                        entry["progress_pct"] = 0.0
+                        entry["speed"] = 0.0
+                        entry["downloaded_bytes"] = 0.0
+                        entry["total_bytes"] = 0.0
+                        entry["started_at"] = 0.0
+                        entry["bt_seeders"] = 0
+                        entry["bt_leechers"] = 0
+                        entry["error_msg"] = ""
+                        state.entries[new_gid] = entry
+                        if task_handle is not None:
+                            state.tasks[new_gid] = task_handle
+                        state.last_edit = 0.0
+                        await _refresh_status_message(client, chat_id, state)
+                    gid = new_gid
+                    await asyncio.sleep(STATUS_POLL_INTERVAL_SECONDS)
+                    continue
                 break
 
             await asyncio.sleep(STATUS_POLL_INTERVAL_SECONDS)
@@ -199,9 +258,14 @@ async def _monitor_download(
             if state.entries.get(gid) is None:
                 return
 
-        if aria2_status == "complete":
-            file_path = await filepath_from_aria2(status)
-            if file_path and await file_exists(file_path):
+        if aria2_status in {"complete", "seeding"}:
+            result_path = await dirpath_from_aria2(status)
+            if result_path is not None:
+                is_dir = await asyncio.to_thread(os.path.isdir, result_path)
+                path_exists = is_dir or await file_exists(result_path)
+            else:
+                path_exists = False
+            if result_path is not None and path_exists:
                 _download_succeeded = True
                 _cmd_msg_id: int | None = None
 
@@ -212,17 +276,23 @@ async def _monitor_download(
                     if _cmd_entry is not None:
                         _cmd_msg_id = _cmd_entry["command_message_id"]
 
-                rel_path = os.path.relpath(file_path)
+                rel_path = os.path.relpath(result_path)
+                is_dir = await asyncio.to_thread(os.path.isdir, result_path)
+                if is_dir:
+                    file_count = len(status.get("files", []))
+                    completion_text = f"✅ **Downloaded:** `{rel_path}/` — {file_count} file(s)"
+                else:
+                    completion_text = f"✅ **Downloaded:** `{rel_path}`"
                 try:
                     await client.send_message(
                         chat_id,
-                        f"✅ **Downloaded:** `{rel_path}`",
+                        completion_text,
                         reply_to_message_id=_cmd_msg_id,  # pyright: ignore[reportArgumentType]
                     )
                 except Exception:
                     await client.send_message(
                         chat_id,
-                        f"✅ **Downloaded:** `{rel_path}`",
+                        completion_text,
                     )
             else:
                 async with state.lock:
@@ -272,17 +342,26 @@ async def _monitor_download(
             if state.entries:
                 # Force an immediate edit so the list reflects the removal.
                 state.last_edit = 0.0
-                await _refresh_status_message(client, chat_id, state)
+                try:
+                    await _refresh_status_message(client, chat_id, state)
+                except ConnectionError:
+                    pass
             elif state.status_message is not None:
                 final_msg = state.status_message
                 state.status_message = None
-                await final_msg.edit_text(
-                    f"{_PANEL_HEADER} — all downloads finished.",
-                )
+                try:
+                    await final_msg.edit_text(
+                        f"{_PANEL_HEADER} — all downloads finished.",
+                    )
+                except ConnectionError:
+                    final_msg = None  # Skip the deferred delete below.
 
         if final_msg is not None:
-            await asyncio.sleep(5.0)
-            await final_msg.delete()
+            try:
+                await asyncio.sleep(5.0)
+                await final_msg.delete()
+            except (ConnectionError, asyncio.CancelledError):
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +451,8 @@ async def download_command(client: Client, message: SafeMessage) -> None:
         "started_at": 0.0,
         "total_bytes": 0.0,
         "downloaded_bytes": 0.0,
+        "bt_seeders": 0,
+        "bt_leechers": 0,
     }
 
     state = get_chat_state(chat_id)

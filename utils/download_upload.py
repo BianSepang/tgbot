@@ -24,6 +24,8 @@ class StatusEntry(TypedDict):
         eta: Estimated seconds remaining (0 when unknown).
         elapsed: Seconds elapsed since the operation started.
         error_msg: Human-readable error description (empty when no error).
+        bt_seeders: Number of BitTorrent seeders (0 for non-BT entries).
+        bt_leechers: Number of BitTorrent leechers (0 for non-BT entries).
     """
 
     id: str
@@ -36,6 +38,8 @@ class StatusEntry(TypedDict):
     eta: float
     elapsed: float
     error_msg: str
+    bt_seeders: int
+    bt_leechers: int
 
 
 def build_progress_bar(
@@ -176,12 +180,16 @@ def build_panel_text(entries: list[StatusEntry], header: str) -> str:
 
                 eta_text = format_duration(eta, style="compact") if eta > 0 else "--:--"
                 elapsed_text = format_duration(elapsed, style="compact") if elapsed > 0 else "--:--"
+                bt_s = entry["bt_seeders"]
+                bt_l = entry["bt_leechers"]
+                peers_line = f"\n   **Peers:** S:{bt_s} L:{bt_l}" if bt_s > 0 or bt_l > 0 else ""
                 blocks.append(
                     f"{idx}. `{display_name}`\n"
                     f"   **ID:** `{short_id}` | {icon} {label}\n"
                     f"   {bar} **{pct:.1f}%**\n"
                     f"{size_line}\n"
                     f"   **ETA:** {eta_text} | **Elapsed:** {elapsed_text}"
+                    f"{peers_line}"
                 )
 
             case "processing":

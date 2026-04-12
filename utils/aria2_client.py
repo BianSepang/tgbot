@@ -1,6 +1,7 @@
 """aria2c RPC daemon lifecycle, async client, and per-chat download state."""
 
 import asyncio
+import base64
 import logging
 import os
 import shutil
@@ -13,7 +14,7 @@ from typing import Literal, TypedDict, cast
 import aiohttp
 
 from core.message import SafeMessage
-from utils.fileio import file_exists
+from utils.fileio import file_exists, read_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,13 @@ async def start_daemon() -> None:
             "--max-connection-per-server=8",
             "--min-split-size=1048576",
             "--quiet=true",
+            # BitTorrent options
+            "--enable-dht=true",
+            "--bt-enable-lpd=true",
+            "--enable-peer-exchange=true",
+            "--seed-time=0",
+            "--bt-save-metadata=true",
+            "--bt-load-saved-metadata=true",
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -133,11 +141,91 @@ async def start_daemon() -> None:
 async def stop_daemon() -> None:
     """Terminates the aria2c subprocess if it is running.
 
+    Before killing the subprocess, performs three cleanup steps:
+
+    1. Force-removes all active and waiting downloads via RPC.
+    2. Purges completed / errored / removed results from aria2's memory.
+    3. Deletes orphaned ``.aria2`` control files from the top-level
+       ``downloads/`` directory.
+
+    Each step is individually guarded so that errors in one step do not
+    prevent the remaining steps or the final process termination.
+
     Returns:
         None
     """
     global _process, _session, ARIA2_AVAILABLE
 
+    # ------------------------------------------------------------------
+    # 1. RPC cleanup: cancel all active + waiting downloads, purge results
+    # ------------------------------------------------------------------
+    if ARIA2_AVAILABLE and _session is not None:
+        try:
+            gids: list[str] = []
+
+            try:
+                active_raw = cast(
+                    list[dict[str, object]],
+                    await _json_rpc("aria2.tellActive", [], rpc_timeout=3.0),
+                )
+                gids.extend(str(entry["gid"]) for entry in active_raw if entry.get("gid"))
+            except (Aria2RPCError, TimeoutError, aiohttp.ClientError) as exc:
+                logger.warning("Could not fetch active downloads during cleanup: %s", exc)
+
+            try:
+                waiting_raw = cast(
+                    list[dict[str, object]],
+                    await _json_rpc("aria2.tellWaiting", [0, 1000], rpc_timeout=3.0),
+                )
+                gids.extend(str(entry["gid"]) for entry in waiting_raw if entry.get("gid"))
+            except (Aria2RPCError, TimeoutError, aiohttp.ClientError) as exc:
+                logger.warning("Could not fetch waiting downloads during cleanup: %s", exc)
+
+            for gid in gids:
+                try:
+                    await _json_rpc("aria2.forceRemove", [gid], rpc_timeout=3.0)
+                except (Aria2RPCError, TimeoutError, aiohttp.ClientError):
+                    pass
+
+            if gids:
+                logger.info("Cancelled %d aria2 download(s) on shutdown.", len(gids))
+
+            try:
+                await _json_rpc("aria2.purgeDownloadResult", [], rpc_timeout=3.0)
+            except (Aria2RPCError, TimeoutError, aiohttp.ClientError) as exc:
+                logger.warning("Could not purge aria2 download results: %s", exc)
+
+        except Exception as exc:
+            logger.warning("Unexpected error during aria2 RPC cleanup: %s", exc)
+
+    # ------------------------------------------------------------------
+    # 2. Delete orphaned .aria2 control files from downloads/
+    # ------------------------------------------------------------------
+    downloads_dir = os.path.join(os.getcwd(), "downloads")
+
+    def _delete_aria2_files() -> int:
+        count = 0
+        try:
+            entries = os.listdir(downloads_dir)
+        except OSError:
+            return count
+        for name in entries:
+            if name.endswith(".aria2"):
+                path = os.path.join(downloads_dir, name)
+                try:
+                    os.unlink(path)
+                    count += 1
+                except OSError as exc:
+                    logger.warning("Could not delete .aria2 file %s: %s", path, exc)
+        return count
+
+    deleted = await asyncio.to_thread(_delete_aria2_files)
+    if deleted:
+        logger.info("Deleted %d orphaned .aria2 control file(s).", deleted)
+
+    # ------------------------------------------------------------------
+    # 3. Close aiohttp session and terminate the subprocess
+    # ------------------------------------------------------------------
     if _session is not None:
         await _session.close()
         _session = None
@@ -178,6 +266,13 @@ class Aria2Status(TypedDict, total=False):
     files: list[dict[str, object]]
     errorCode: str
     errorMessage: str
+    # BitTorrent-specific fields
+    bittorrent: dict[str, object]
+    numSeeders: str
+    connections: str
+    numPieces: str
+    pieceLength: str
+    followedBy: list[str]  # GIDs spawned after magnet metadata-fetch completes
 
 
 async def _json_rpc(
@@ -269,6 +364,55 @@ async def add_uri(
         raise TimeoutError("aria2c RPC timed out while adding URI") from exc
 
 
+async def add_torrent(torrent_file_path: str) -> str:
+    """Adds a BitTorrent download from a local ``.torrent`` file and returns the GID.
+
+    The torrent file is read from disk and base64-encoded before being sent
+    to the aria2c RPC endpoint via ``aria2.addTorrent``.
+
+    Args:
+        torrent_file_path: Absolute path to a ``.torrent`` file on disk.
+
+    Returns:
+        The GID string assigned by aria2c.
+
+    Raises:
+        TimeoutError: If the RPC call exceeds the default timeout.
+        FileNotFoundError: If the torrent file does not exist.
+    """
+    raw = await read_bytes(torrent_file_path)
+    encoded = await asyncio.to_thread(base64.b64encode, raw)
+    torrent_b64 = encoded.decode("ascii")
+
+    try:
+        result = await _json_rpc("aria2.addTorrent", [torrent_b64])
+        return str(result)
+    except TimeoutError as exc:
+        raise TimeoutError("aria2c RPC timed out while adding torrent") from exc
+
+
+async def add_magnet(magnet_uri: str) -> str:
+    """Adds a magnet link download and returns the assigned GID.
+
+    Magnet URIs are passed to ``aria2.addUri`` like any other URI.  The
+    caller should validate the URI format before invoking this function.
+
+    Args:
+        magnet_uri: A ``magnet:?xt=urn:btih:...`` URI string.
+
+    Returns:
+        The GID string assigned by aria2c.
+
+    Raises:
+        TimeoutError: If the RPC call exceeds the default timeout.
+    """
+    try:
+        result = await _json_rpc("aria2.addUri", [[magnet_uri]])
+        return str(result)
+    except TimeoutError as exc:
+        raise TimeoutError("aria2c RPC timed out while adding magnet link") from exc
+
+
 async def remove_download(gid: str) -> None:
     """Removes or force-removes a download by GID.
 
@@ -308,7 +452,7 @@ async def tell_status(gid: str) -> Aria2Status:
             await _json_rpc("aria2.tellStatus", [gid], rpc_timeout=5.0),
         )
         files = cast(list[dict[str, object]], raw.get("files", []))
-        return Aria2Status(
+        result = Aria2Status(
             gid=str(raw.get("gid", "")),
             status=str(raw.get("status", "")),
             totalLength=str(raw.get("totalLength", "0")),
@@ -318,6 +462,18 @@ async def tell_status(gid: str) -> Aria2Status:
             errorCode=str(raw.get("errorCode", "")),
             errorMessage=str(raw.get("errorMessage", "")),
         )
+        # Populate BitTorrent-specific fields when present.
+        bt = raw.get("bittorrent")
+        if isinstance(bt, dict):
+            result["bittorrent"] = bt
+        for key in ("numSeeders", "connections", "numPieces", "pieceLength"):
+            val = raw.get(key)
+            if val is not None:
+                result[key] = str(val)  # pyright: ignore[reportIndexIssue]
+        followed = raw.get("followedBy")
+        if isinstance(followed, list):
+            result["followedBy"] = [str(g) for g in followed]
+        return result
     except TimeoutError as exc:
         raise TimeoutError(f"aria2c RPC timed out while querying status for {gid}") from exc
 
@@ -429,6 +585,8 @@ class DownloadEntry(TypedDict):
     started_at: float
     total_bytes: float
     downloaded_bytes: float
+    bt_seeders: int
+    bt_leechers: int
 
 
 def filename_from_aria2(status: Aria2Status) -> str:
@@ -460,6 +618,29 @@ def filename_from_aria2(status: Aria2Status) -> str:
     return "download"
 
 
+def bt_name_from_aria2(status: Aria2Status) -> str | None:
+    """Extracts the torrent name from an aria2c status response.
+
+    Looks for the ``bittorrent.info.name`` path in the status dict.  Returns
+    ``None`` when the download is not a BitTorrent transfer or when metadata
+    has not been fetched yet (common for magnet links at startup).
+
+    Args:
+        status: ``Aria2Status`` dict returned by ``tell_status``.
+
+    Returns:
+        The torrent name string, or ``None`` if unavailable.
+    """
+    bt = status.get("bittorrent")
+    if not isinstance(bt, dict):
+        return None
+    info = bt.get("info")
+    if not isinstance(info, dict):
+        return None
+    name = info.get("name")
+    return str(name) if isinstance(name, str) and name else None
+
+
 async def filepath_from_aria2(status: Aria2Status) -> str | None:
     """Extracts and validates the absolute file path from an aria2c status response.
 
@@ -477,6 +658,41 @@ async def filepath_from_aria2(status: Aria2Status) -> str | None:
             if isinstance(path, str) and path and await file_exists(path):
                 return path
     return None
+
+
+async def dirpath_from_aria2(status: Aria2Status) -> str | None:
+    """Returns the download path for a completed torrent or HTTP download.
+
+    For multi-file torrents (more than one entry in ``files``), returns the
+    parent directory of the first file after confirming the directory exists.
+    For single-file downloads, returns the file path itself (same behaviour as
+    ``filepath_from_aria2``).
+
+    Args:
+        status: ``Aria2Status`` dict returned by ``tell_status``.
+
+    Returns:
+        Absolute directory path (for multi-file), absolute file path (for
+        single-file), or ``None`` when the path cannot be determined.
+    """
+    files = status.get("files")
+    if not isinstance(files, list) or not files:
+        return None
+
+    if len(files) > 1:
+        first = files[0]
+        if not isinstance(first, dict):
+            return None
+        raw_path = first.get("path")
+        if not isinstance(raw_path, str) or not raw_path:
+            return None
+        dir_path = os.path.dirname(raw_path)
+        if dir_path and await asyncio.to_thread(os.path.isdir, dir_path):
+            return dir_path
+        return None
+
+    # Single-file: delegate to filepath_from_aria2.
+    return await filepath_from_aria2(status)
 
 
 @dataclass

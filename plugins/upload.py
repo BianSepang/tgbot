@@ -366,6 +366,8 @@ async def _upload_folder(
         eta=0.0,
         elapsed=0.0,
         error_msg="",
+        bt_seeders=0,
+        bt_leechers=0,
     )
 
     success_count = 0
@@ -931,6 +933,8 @@ async def _run_upload(
         "eta": 0.0,
         "elapsed": 0.0,
         "error_msg": "",
+        "bt_seeders": 0,
+        "bt_leechers": 0,
     }
 
     # Rate-limited state for the TG-reply download progress callback.
