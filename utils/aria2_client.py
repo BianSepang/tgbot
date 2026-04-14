@@ -30,6 +30,12 @@ _process: asyncio.subprocess.Process | None = None
 _session: aiohttp.ClientSession | None = None
 
 
+def _is_expected_shutdown_disconnect(exc: BaseException) -> bool:
+    """Returns whether an RPC error is expected while the daemon is stopping."""
+
+    return isinstance(exc, aiohttp.ClientConnectionError)
+
+
 class Aria2RPCError(Exception):
     """Raised when aria2c JSON-RPC endpoint returns an error object.
 
@@ -159,41 +165,64 @@ async def stop_daemon() -> None:
     # ------------------------------------------------------------------
     # 1. RPC cleanup: cancel all active + waiting downloads, purge results
     # ------------------------------------------------------------------
-    if ARIA2_AVAILABLE and _session is not None:
+    if ARIA2_AVAILABLE and _session is not None and not _session.closed:
         try:
             gids: list[str] = []
+            rpc_cleanup_available = True
 
-            try:
-                active_raw = cast(
-                    list[dict[str, object]],
-                    await _json_rpc("aria2.tellActive", [], rpc_timeout=3.0),
-                )
-                gids.extend(str(entry["gid"]) for entry in active_raw if entry.get("gid"))
-            except (Aria2RPCError, TimeoutError, aiohttp.ClientError) as exc:
-                logger.warning("Could not fetch active downloads during cleanup: %s", exc)
+            def _handle_cleanup_rpc_error(action: str, exc: BaseException) -> None:
+                nonlocal rpc_cleanup_available
+                if _is_expected_shutdown_disconnect(exc):
+                    if rpc_cleanup_available:
+                        logger.info(
+                            "aria2 RPC cleanup ended early during shutdown while %s: "
+                            "daemon is already disconnecting (%s)",
+                            action,
+                            exc,
+                        )
+                    rpc_cleanup_available = False
+                    return
+                logger.warning("Could not %s during cleanup: %s", action, exc)
 
-            try:
-                waiting_raw = cast(
-                    list[dict[str, object]],
-                    await _json_rpc("aria2.tellWaiting", [0, 1000], rpc_timeout=3.0),
-                )
-                gids.extend(str(entry["gid"]) for entry in waiting_raw if entry.get("gid"))
-            except (Aria2RPCError, TimeoutError, aiohttp.ClientError) as exc:
-                logger.warning("Could not fetch waiting downloads during cleanup: %s", exc)
+            if rpc_cleanup_available:
+                try:
+                    active_raw = cast(
+                        list[dict[str, object]],
+                        await _json_rpc("aria2.tellActive", [], rpc_timeout=3.0),
+                    )
+                    gids.extend(str(entry["gid"]) for entry in active_raw if entry.get("gid"))
+                except (Aria2RPCError, TimeoutError, aiohttp.ClientError) as exc:
+                    _handle_cleanup_rpc_error("fetch active downloads", exc)
+
+            if rpc_cleanup_available:
+                try:
+                    waiting_raw = cast(
+                        list[dict[str, object]],
+                        await _json_rpc("aria2.tellWaiting", [0, 1000], rpc_timeout=3.0),
+                    )
+                    gids.extend(str(entry["gid"]) for entry in waiting_raw if entry.get("gid"))
+                except (Aria2RPCError, TimeoutError, aiohttp.ClientError) as exc:
+                    _handle_cleanup_rpc_error("fetch waiting downloads", exc)
 
             for gid in gids:
+                if not rpc_cleanup_available:
+                    break
                 try:
                     await _json_rpc("aria2.forceRemove", [gid], rpc_timeout=3.0)
+                except aiohttp.ClientConnectionError as exc:
+                    _handle_cleanup_rpc_error(f"cancel download {gid}", exc)
+                    break
                 except (Aria2RPCError, TimeoutError, aiohttp.ClientError):
                     pass
 
             if gids:
                 logger.info("Cancelled %d aria2 download(s) on shutdown.", len(gids))
 
-            try:
-                await _json_rpc("aria2.purgeDownloadResult", [], rpc_timeout=3.0)
-            except (Aria2RPCError, TimeoutError, aiohttp.ClientError) as exc:
-                logger.warning("Could not purge aria2 download results: %s", exc)
+            if rpc_cleanup_available:
+                try:
+                    await _json_rpc("aria2.purgeDownloadResult", [], rpc_timeout=3.0)
+                except (Aria2RPCError, TimeoutError, aiohttp.ClientError) as exc:
+                    _handle_cleanup_rpc_error("purge aria2 download results", exc)
 
         except Exception as exc:
             logger.warning("Unexpected error during aria2 RPC cleanup: %s", exc)
