@@ -34,10 +34,12 @@ cookies_file = "cookies.txt"
 
 
 [gdrive]
-# [OPTIONAL] Path to a Google service account JSON key file used for
-# Google Drive uploads. Generate one in Google Cloud Console and share
-# your target Drive folder with the service account e-mail address.
-service_account_file = "service_account.json"
+# [OPTIONAL] Path to a Google Drive credentials JSON file.
+# Supported formats:
+#   - OAuth2 authorized-user JSON with refresh_token
+#   - Service account JSON key
+# Prefer `credentials_file`; `service_account_file` remains a legacy alias.
+credentials_file = "gdrive_credentials.json"
 
 # [OPTIONAL] Google Drive folder ID to upload files into.
 # Copy the ID from the folder's URL:

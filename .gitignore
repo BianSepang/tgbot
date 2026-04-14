@@ -80,8 +80,10 @@ bot_state.db
 # Cookies file
 cookies.txt
 
-# Google drive service account
+# Google drive files
 service_account.json
+gdrive_credentials.json
+credentials.json
 
 # OS generated files
 .DS_Store
@@ -89,6 +91,7 @@ service_account.json
 .github/copilot-instructions.md
 .github/instructions
 .github/skills
+.codex
 ._*
 .Spotlight-V100
 .Trashes

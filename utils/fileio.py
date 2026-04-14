@@ -76,6 +76,28 @@ async def read_text(path: str | Path, encoding: str = "utf-8") -> str:
     return await asyncio.to_thread(_read)
 
 
+async def write_text(path: str | Path, content: str, encoding: str = "utf-8") -> None:
+    """Writes text content to a file without blocking the event loop.
+
+    Args:
+        path: Path to the text file to write.
+        content: Full string content to write into the file.
+        encoding: Text encoding to use when writing. Defaults to ``"utf-8"``.
+
+    Returns:
+        None
+
+    Raises:
+        OSError: On write errors.
+    """
+
+    def _write() -> None:
+        with open(path, "w", encoding=encoding) as fh:
+            fh.write(content)
+
+    await asyncio.to_thread(_write)
+
+
 async def read_bytes(path: str | Path) -> bytes:
     """Reads the entire contents of a binary file and returns it as ``bytes``.
 

@@ -1,81 +1,238 @@
-# Pyrofork Telegram Bot
+# Telegram Bot
 
-This is a robust and maintainable Telegram bot created with Python and the [Pyrofork](https://github.com/Mayuri-Chan/pyrofork) framework.
+A modular Telegram bot built with Python 3.12 and [Pyrofork](https://github.com/Mayuri-Chan/pyrofork). It combines classic bot commands with practical media tooling:
+
+- direct file downloads through `aria2c`
+- interactive YouTube search and downloads through `yt-dlp`
+- uploads back to Telegram
+- optional Google Drive uploads, listing, and deletion
+- runtime enable/disable controls for commands and plugins
+
+The codebase is organized around small plugin modules, with command metadata automatically feeding the in-bot help menu.
+
+## Highlights
+
+- Plugin-based command system with centralized handler registration
+- Graceful shutdown and restart flow
+- Persistent command/plugin state stored in SQLite
+- Per-chat download status panels with cancellable jobs
+- YouTube URL download and search-driven selection flow
+- Torrent and magnet support through `aria2c`
+- Optional Google Drive integration using OAuth2 or a service account
 
 ## Requirements
-- Python 3.12+
-- [uv](https://github.com/astral-sh/uv) (for package management)
 
-## Setup Instructions
+Required:
 
-1. **Install uv** (If you don't already have it):
-   ```bash
-   pip install uv
-   ```
+- Python `3.12+`
+- [uv](https://docs.astral.sh/uv/) for dependency management
+- Telegram `api_id`, `api_hash`, and bot token
 
-2. **Configure your credentials**:
-   A sample `config.toml` file is already created in the project root. You must populate it with your own credentials:
+Optional, but needed for some features:
 
-   ```toml
-   [bot]
-   api_id = 1234567 # Replace with your API ID from my.telegram.org
-   api_hash = "your_api_hash_here" # Replace with your API Hash
-   bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11" # Replace with your Bot Token from @BotFather
-   admins = [123456789, 987654321] # List of user IDs that are allowed to restart/shutdown the bot
-   ```
-   *To find your Telegram App `api_id` and `api_hash`, visit [my.telegram.org](https://my.telegram.org/).
+- `aria2c` on `PATH` for `/download`, `/aria`, URL-based `/upload`, and download cancellation
+- Google OAuth2 authorized-user JSON or service account JSON for Google Drive commands
+- `cookies.txt` for `yt-dlp` when you need authenticated or age-gated access
 
-3. **Dependencies**:
-   Dependencies are managed using `uv`. They should be automatically picked up, but if you need to install them or sync the environment manually, you can run:
-   ```bash
-   uv sync
-   ```
+## Quick Start
 
-## Running the Bot
+1. Install dependencies:
 
-You can run your bot via `uv` so it uses the proper isolated environment:
+```bash
+uv sync
+```
+
+2. Create your runtime config:
+
+```bash
+cp config.sample.toml config.toml
+```
+
+3. Edit `config.toml` and fill in at least:
+
+```toml
+[bot]
+api_id = 1234567
+api_hash = "your-api-hash"
+bot_token = "123456789:your-bot-token"
+admins = [123456789]
+upload_mode = "document"
+```
+
+4. Start the bot:
 
 ```bash
 uv run python main.py
 ```
 
-## Features and Commands
+## Configuration
 
-- `/start` - Greets you. (Available to anyone)
-- `/ping` - Replies with the current bot latency. (Available to anyone)
-- `/restart` - Restarts the bot process gracefully. **(Admins Only)**
-- `/shutdown` - Turns the bot off gracefully. **(Admins Only)**
-- **Ctrl+C** triggers a graceful shutdown.
+The bot reads `config.toml` at startup and exits immediately if required values are missing.
 
-## Code Structure
-This bot is built using a modular architecture utilizing Pyrogram's "Smart Plugins". This allows for commands and features to be neatly organized rather than cluttered in a single file.
+### `[bot]`
 
-- **`config.toml`**: Holds bot credentials, API keys, and configurations.
-- **`main.py`**: The minimalist entry point script. It handles logging, binds graceful exits, initializes the `Client`, and loads all plugins.
-- **`core/`**: Central utilities directory.
-  - `config.py`: Parses the `.toml` file and safely exposes configuration variables.
-  - `filters.py`: Contains custom event filters, such as checking if a user is an administrator (`admin_filter`).
-- **`plugins/`**: The directory where all bot commands live. The client automatically registers these on startup.
-  - `general.py`, `admin.py`, etc.
-- **`pyproject.toml`** & **`uv.lock`**: Manage the project environment and dependencies securely using `uv`.
+- `api_id`: Telegram API ID from `https://my.telegram.org`
+- `api_hash`: Telegram API hash from `https://my.telegram.org`
+- `bot_token`: Bot token from `@BotFather`
+- `admins`: Telegram user IDs allowed to use admin-only commands
+- `upload_mode`: `"document"` or `"smart"`
 
-## Creating New Commands (Plugins)
-Thanks to the Smart Plugin system, adding new features is incredibly easy. You just need to create a new `.py` file inside the `plugins/` directory.
+`upload_mode = "smart"` makes Telegram uploads try media-aware send methods such as photo, video, or audio. `"document"` always sends raw files.
 
-Here is an example structure to add an `/echo` command:
-```python
-# plugins/echo.py
+### `[ytdl]`
 
-from pyrogram import Client, filters
-from pyrogram.types import Message
+- `cookies_file`: optional path to a Netscape-format cookies file
 
-@Client.on_message(filters.command("echo"))
-async def echo_command(client: Client, message: Message):
-    # Ensure there is text to echo after the command
-    if len(message.command) > 1:
-        text = message.text.split(None, 1)[1]
-        await message.reply_text(text)
-    else:
-        await message.reply_text("Please provide something to echo!")
+### `[gdrive]`
+
+- `credentials_file`: optional path to a Google OAuth2 authorized-user JSON
+  with `refresh_token`, or a service account JSON key
+- `service_account_file`: legacy alias for `credentials_file`
+- `folder_id`: target Google Drive folder ID
+
+For OAuth2, the file must already be an authorized-user credentials JSON
+containing a refresh token. A client-secret-only file is not sufficient.
+
+If Google Drive is not configured, the bot still runs; only Drive-specific commands are unavailable.
+
+### Google Drive OAuth2 Setup
+
+Use this flow if you want the bot to access Google Drive with your own Google
+account instead of a service account.
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/).
+2. Create a new project or select an existing one.
+3. Enable the Google Drive API for that project.
+   Open **APIs & Services** → **Library** → search for **Google Drive API** → click **Enable**.
+4. Configure the OAuth consent screen.
+   Open **APIs & Services** → **OAuth consent screen**.
+   If you use a personal Gmail account, choose **External**.
+   If the app is in testing mode, add your own Google account under **Test users**.
+5. Create a desktop OAuth client.
+   Open **APIs & Services** → **Credentials** → **Create Credentials** → **OAuth client ID**.
+   Choose **Desktop app** as the application type.
+6. Download the OAuth client JSON from Google Cloud and place it in the project root as `credentials.json`.
+   This is the file downloaded from Google Cloud, not the final bot credentials file.
+7. Generate the bot-ready authorized-user credentials file:
+
+```bash
+uv run python generate_gdrive_credentials.py credentials.json -o gdrive_credentials.json
 ```
-Once you save this file, simply restart your bot and the `/echo` command will automatically register!
+
+8. The script will print a Google authorization URL in the terminal.
+   Open it in your browser, sign in with the Google account you want the bot to use, and approve access.
+9. After approval, Google will redirect back to `http://127.0.0.1:53682/`.
+   When that succeeds, the script writes `gdrive_credentials.json`.
+10. Point your bot config at the generated file:
+
+```toml
+[gdrive]
+credentials_file = "gdrive_credentials.json"
+folder_id = "your-google-drive-folder-id-here"
+```
+
+The generated `gdrive_credentials.json` is an OAuth2 authorized-user file that
+contains a refresh token and can be used directly by the bot.
+
+Notes:
+
+- The generator script requests `https://www.googleapis.com/auth/drive`, which
+  is sufficient for upload, list, permission changes, folder creation, and delete operations.
+- Keep both `credentials.json` and `gdrive_credentials.json` private. Do not commit them.
+- If the callback step fails, ensure that `127.0.0.1:53682` is reachable on your machine and rerun the script.
+
+## Commands
+
+### General
+
+- `/start` — greet the user
+- `/ping` — show bot latency
+- `/help` — open the interactive help menu
+
+### Media
+
+- `/download <url>` or `/dl <url>` — download a direct file into `downloads/`
+- `/aria <magnet|torrent-url>` — download a magnet or torrent via `aria2c`
+- `/ytdl <url or search query>` — interactive YouTube downloader/search flow
+- `/cancel <id|all>` — cancel an active download or upload
+
+### Admin
+
+- `/restart` — restart the bot process
+- `/shutdown` — stop the bot gracefully
+- `/disable <command|plugin>` — disable a command or whole plugin globally
+- `/enable <command|plugin>` — re-enable a command or plugin
+- `/plugins` — list plugin status and command availability
+- `/eval <code>` or `/ev <code>` — evaluate Python
+- `/shell <command>` or `/sh <command>` — run a shell command
+
+### Admin Media / Drive
+
+- `/upload` — upload a replied file, a local path in `downloads/`, or a URL
+- `/upload -gd ...` — upload to Google Drive instead of Telegram
+- `/upload -tg ...` — explicitly upload to Telegram
+- `/gdlist [search]` or `/gdl [search]` — list configured Drive folder contents
+- `/gddel <fileId>` or `/gdd <fileId>` — delete a file or folder from Drive
+
+## Typical Workflows
+
+Download a file, then send it back to Telegram:
+
+```text
+/download https://example.com/file.zip
+/upload downloads/file.zip
+```
+
+Upload a replied Telegram file to Google Drive:
+
+```text
+/upload -gd
+```
+
+Download from YouTube by search query:
+
+```text
+/ytdl never gonna give you up
+```
+
+Download a torrent or magnet:
+
+```text
+/aria magnet:?xt=urn:btih:...
+```
+
+## Runtime Notes
+
+- The bot creates and uses `downloads/` for downloaded files.
+- SQLite state is stored in `bot_state.db`.
+- `aria2c` is started automatically on launch if the binary is available.
+- If `aria2c` is missing, the bot still starts, but aria-backed commands stay unavailable.
+- Restart confirmation is persisted so the bot can edit the previous restart message after boot.
+
+## Project Layout
+
+```text
+.
+├── core/        # config loading, filters, handler registration, safe wrappers
+├── plugins/     # user-facing commands and callback handlers
+├── utils/       # aria2, Google Drive, yt-dlp, DB, and helper utilities
+├── main.py      # process entrypoint and lifecycle wiring
+├── config.sample.toml
+├── pyproject.toml
+└── uv.lock
+```
+
+## Development
+
+Install dev tools:
+
+```bash
+uv sync --group dev
+```
+
+Run checks:
+
+```bash
+uv run ruff check .
+uv run pyright
+```

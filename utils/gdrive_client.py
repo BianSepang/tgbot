@@ -1,9 +1,10 @@
 """Google Drive API client utilities.
 
 All HTTP calls use ``aiohttp`` for fully non-blocking operation.
-Service-account credentials are exchanged for a short-lived Bearer token
-using ``google-auth`` JWT utilities, with an in-memory cache so the token
-is refreshed at most once per hour.
+The client accepts either a Google service-account JSON key or an OAuth2
+authorized-user credentials JSON with a refresh token, then exchanges that
+credential for a short-lived Bearer token with an in-memory cache so the
+token is refreshed at most once per hour.
 """
 
 import asyncio
@@ -30,7 +31,8 @@ _SCOPES: list[str] = [
 _CHUNK_SIZE: int = 10 * 1024 * 1024
 
 _TOKEN_URI: str = "https://oauth2.googleapis.com/token"
-_GRANT_TYPE: str = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+_JWT_GRANT_TYPE: str = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+_REFRESH_TOKEN_GRANT_TYPE: str = "refresh_token"
 _DRIVE_UPLOAD_URL: str = "https://www.googleapis.com/upload/drive/v3/files"
 _DRIVE_FILES_URL: str = "https://www.googleapis.com/drive/v3/files"
 
@@ -44,6 +46,13 @@ _TOKEN_REFRESH_MARGIN: int = 60
 _cached_token: str = ""
 _token_expiry: float = 0.0
 _token_lock: asyncio.Lock = asyncio.Lock()
+
+
+class _LoadedCredentials(TypedDict):
+    """Parsed Google Drive credentials loaded from the configured JSON file."""
+
+    kind: str
+    data: dict[str, object]
 
 
 class DriveFileResult(TypedDict):
@@ -82,13 +91,193 @@ class DriveListItem(TypedDict):
     webViewLink: str
 
 
-async def _get_access_token(session: aiohttp.ClientSession) -> str:
-    """Returns a valid Bearer token for the configured service account.
+def _require_string_field(data: dict[str, object], field_name: str, label: str) -> str:
+    """Returns a non-empty string field from a parsed credentials payload.
 
-    Checks the in-memory cache first; performs an async JWT-bearer token
-    exchange only when the token is absent or within ``_TOKEN_REFRESH_MARGIN``
-    seconds of expiry.  The refresh request is serialised via ``_token_lock``
-    to prevent redundant concurrent exchanges on start-up.
+    Args:
+        data: Parsed JSON object from the configured credentials file.
+        field_name: Key expected to be present and populated.
+        label: Human-readable credential type used in error messages.
+
+    Returns:
+        The field value as a non-empty string.
+
+    Raises:
+        RuntimeError: When the field is missing or empty.
+    """
+    value = data.get(field_name)
+    if isinstance(value, str) and value:
+        return value
+    raise RuntimeError(f"{label} is missing required field '{field_name}'.")
+
+
+def _is_service_account_credentials(data: dict[str, object]) -> bool:
+    """Detects a Google service-account credentials payload.
+
+    Args:
+        data: Parsed credentials JSON object.
+
+    Returns:
+        ``True`` when the payload looks like a service-account key file.
+    """
+    credential_type = data.get("type")
+    return credential_type == "service_account" or (
+        isinstance(data.get("private_key"), str) and isinstance(data.get("client_email"), str)
+    )
+
+
+def _is_authorized_user_credentials(data: dict[str, object]) -> bool:
+    """Detects a Google OAuth2 authorized-user credentials payload.
+
+    Args:
+        data: Parsed credentials JSON object.
+
+    Returns:
+        ``True`` when the payload looks like an authorized-user credentials file.
+    """
+    credential_type = data.get("type")
+    return credential_type == "authorized_user" or (
+        isinstance(data.get("refresh_token"), str)
+        and isinstance(data.get("client_id"), str)
+        and isinstance(data.get("client_secret"), str)
+    )
+
+
+async def _load_credentials() -> _LoadedCredentials:
+    """Loads and classifies the configured Google Drive credentials file.
+
+    Returns:
+        A typed dict containing the credential kind and parsed JSON payload.
+
+    Raises:
+        RuntimeError: When Drive is not configured or the JSON shape is unsupported.
+    """
+    from core.config import GDRIVE_CREDENTIALS_FILE
+
+    if GDRIVE_CREDENTIALS_FILE is None:
+        raise RuntimeError(
+            "Google Drive is not configured. Set [gdrive] credentials_file in config.toml."
+        )
+
+    loaded = json.loads(await read_text(GDRIVE_CREDENTIALS_FILE))
+    if not isinstance(loaded, dict):
+        raise RuntimeError("Google Drive credentials file must contain a JSON object.")
+
+    if _is_service_account_credentials(loaded):
+        return _LoadedCredentials(kind="service_account", data=loaded)
+
+    if _is_authorized_user_credentials(loaded):
+        return _LoadedCredentials(kind="authorized_user", data=loaded)
+
+    if isinstance(loaded.get("installed"), dict) or isinstance(loaded.get("web"), dict):
+        raise RuntimeError(
+            "Google Drive OAuth2 client-secret files are not enough by themselves. "
+            "Use an authorized-user credentials JSON that already contains a refresh_token."
+        )
+
+    raise RuntimeError(
+        "Unsupported Google Drive credentials file. Use a service-account JSON key or an "
+        "OAuth2 authorized-user JSON with refresh_token."
+    )
+
+
+async def _refresh_service_account_token(
+    session: aiohttp.ClientSession,
+    credentials: dict[str, object],
+) -> tuple[str, int]:
+    """Refreshes an access token from a service-account credentials file.
+
+    Args:
+        session: Active ``aiohttp`` session used for the token POST request.
+        credentials: Parsed service-account JSON object.
+
+    Returns:
+        A tuple of ``(access_token, expires_in_seconds)``.
+
+    Raises:
+        RuntimeError: When the credentials file is malformed or token refresh fails.
+    """
+    from google.auth import crypt as google_crypt  # type: ignore[import-untyped]
+    from google.auth import jwt as google_jwt  # type: ignore[import-untyped]
+
+    label = "Google service-account credentials"
+    client_email = _require_string_field(credentials, "client_email", label)
+    token_uri = str(credentials.get("token_uri") or _TOKEN_URI)
+
+    signer: object = google_crypt.RSASigner.from_service_account_info(credentials)
+    iat = int(time.time())
+    payload: dict[str, object] = {
+        "iss": client_email,
+        "sub": client_email,
+        "scope": " ".join(_SCOPES),
+        "aud": token_uri,
+        "iat": iat,
+        "exp": iat + 3600,
+    }
+    assertion_raw: object = google_jwt.encode(signer, payload)
+    assertion = (
+        assertion_raw.decode()  # type: ignore[union-attr]
+        if isinstance(assertion_raw, bytes)
+        else str(assertion_raw)
+    )
+
+    async with session.post(
+        token_uri,
+        data={"grant_type": _JWT_GRANT_TYPE, "assertion": assertion},
+        timeout=aiohttp.ClientTimeout(total=30),
+    ) as resp:
+        if resp.status != 200:
+            body = await resp.text()
+            raise RuntimeError(f"Token refresh failed ({resp.status}): {body[:300]}")
+        token_data: dict[str, str | int] = await resp.json()
+
+    return str(token_data["access_token"]), int(token_data.get("expires_in", 3600))
+
+
+async def _refresh_authorized_user_token(
+    session: aiohttp.ClientSession,
+    credentials: dict[str, object],
+) -> tuple[str, int]:
+    """Refreshes an access token from OAuth2 authorized-user credentials.
+
+    Args:
+        session: Active ``aiohttp`` session used for the token POST request.
+        credentials: Parsed authorized-user JSON object.
+
+    Returns:
+        A tuple of ``(access_token, expires_in_seconds)``.
+
+    Raises:
+        RuntimeError: When the credentials file is malformed or token refresh fails.
+    """
+    label = "Google OAuth2 credentials"
+    token_uri = str(credentials.get("token_uri") or _TOKEN_URI)
+
+    async with session.post(
+        token_uri,
+        data={
+            "grant_type": _REFRESH_TOKEN_GRANT_TYPE,
+            "client_id": _require_string_field(credentials, "client_id", label),
+            "client_secret": _require_string_field(credentials, "client_secret", label),
+            "refresh_token": _require_string_field(credentials, "refresh_token", label),
+        },
+        timeout=aiohttp.ClientTimeout(total=30),
+    ) as resp:
+        if resp.status != 200:
+            body = await resp.text()
+            raise RuntimeError(f"OAuth2 token refresh failed ({resp.status}): {body[:300]}")
+        token_data: dict[str, str | int] = await resp.json()
+
+    return str(token_data["access_token"]), int(token_data.get("expires_in", 3600))
+
+
+async def _get_access_token(session: aiohttp.ClientSession) -> str:
+    """Returns a valid Bearer token for the configured Google credentials.
+
+    Checks the in-memory cache first; performs a token exchange only when the
+    token is absent or within ``_TOKEN_REFRESH_MARGIN`` seconds of expiry. The
+    refresh request is serialised via ``_token_lock`` to prevent redundant
+    concurrent exchanges on start-up.
 
     Args:
         session: Active ``aiohttp`` session used for the token POST request.
@@ -97,8 +286,7 @@ async def _get_access_token(session: aiohttp.ClientSession) -> str:
         A valid OAuth 2.0 Bearer token string.
 
     Raises:
-        RuntimeError: When Google Drive is not configured or the token
-            exchange with Google's OAuth 2.0 endpoint fails.
+        RuntimeError: When Drive is not configured or token refresh fails.
     """
     global _cached_token, _token_expiry
 
@@ -107,53 +295,24 @@ async def _get_access_token(session: aiohttp.ClientSession) -> str:
         return _cached_token
 
     async with _token_lock:
-        # Double-check after acquiring the lock in case another coroutine
-        # already refreshed the token while this one was waiting.
         now = time.time()
         if _cached_token and now < _token_expiry - _TOKEN_REFRESH_MARGIN:
             return _cached_token
 
-        from core.config import GDRIVE_SERVICE_ACCOUNT_FILE
-
-        if GDRIVE_SERVICE_ACCOUNT_FILE is None:
-            raise RuntimeError(
-                "Google Drive is not configured. Set [gdrive] service_account_file in config.toml."
+        loaded_credentials = await _load_credentials()
+        if loaded_credentials["kind"] == "service_account":
+            access_token, expires_in = await _refresh_service_account_token(
+                session,
+                loaded_credentials["data"],
+            )
+        else:
+            access_token, expires_in = await _refresh_authorized_user_token(
+                session,
+                loaded_credentials["data"],
             )
 
-        from google.auth import crypt as google_crypt  # type: ignore[import-untyped]
-        from google.auth import jwt as google_jwt  # type: ignore[import-untyped]
-
-        sa_info: dict[str, str] = json.loads(await read_text(GDRIVE_SERVICE_ACCOUNT_FILE))
-
-        signer: object = google_crypt.RSASigner.from_service_account_info(sa_info)
-        iat = int(time.time())
-        payload: dict[str, object] = {
-            "iss": sa_info["client_email"],
-            "sub": sa_info["client_email"],
-            "scope": " ".join(_SCOPES),
-            "aud": _TOKEN_URI,
-            "iat": iat,
-            "exp": iat + 3600,
-        }
-        assertion_raw: object = google_jwt.encode(signer, payload)
-        assertion = (
-            assertion_raw.decode()  # type: ignore[union-attr]
-            if isinstance(assertion_raw, bytes)
-            else str(assertion_raw)
-        )
-
-        async with session.post(
-            _TOKEN_URI,
-            data={"grant_type": _GRANT_TYPE, "assertion": assertion},
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as resp:
-            if resp.status != 200:
-                body = await resp.text()
-                raise RuntimeError(f"Token refresh failed ({resp.status}): {body[:300]}")
-            token_data: dict[str, str | int] = await resp.json()
-
-        _cached_token = str(token_data["access_token"])
-        _token_expiry = time.time() + int(token_data.get("expires_in", 3600))
+        _cached_token = access_token
+        _token_expiry = time.time() + expires_in
         return _cached_token
 
 
@@ -614,8 +773,8 @@ async def delete_drive_file(file_id: str) -> tuple[str, str]:
         RuntimeError: When Google Drive is not configured.
         FileNotFoundError: When no item with ``file_id`` exists in Drive
             (HTTP 404 from either the GET or the DELETE).
-        PermissionError: When the service account lacks permission to access
-            or delete the item (HTTP 403).
+        PermissionError: When the configured Google credentials lack
+            permission to access or delete the item (HTTP 403).
         RuntimeError: On any other non-2xx response from the Drive API.
     """
     timeout = aiohttp.ClientTimeout(total=30)

@@ -28,6 +28,7 @@ class YtdlConfig(TypedDict, total=False):
 class GdriveConfig(TypedDict, total=False):
     """Shape of the ``[gdrive]`` section in config.toml."""
 
+    credentials_file: str
     service_account_file: str
     folder_id: str
 
@@ -77,19 +78,25 @@ else:
 
 GDRIVE_CONFIG: GdriveConfig = cast(GdriveConfig, config.get("gdrive", {}))
 
-_raw_sa_path: str | None = GDRIVE_CONFIG.get("service_account_file")
-if _raw_sa_path is not None:
-    _resolved_sa_path: str = os.path.abspath(_raw_sa_path)
-    if os.path.isfile(_resolved_sa_path):
-        GDRIVE_SERVICE_ACCOUNT_FILE: str | None = _resolved_sa_path
+_raw_gdrive_creds_path: str | None = GDRIVE_CONFIG.get("credentials_file") or GDRIVE_CONFIG.get(
+    "service_account_file"
+)
+if _raw_gdrive_creds_path is not None:
+    _resolved_gdrive_creds_path: str = os.path.abspath(_raw_gdrive_creds_path)
+    if os.path.isfile(_resolved_gdrive_creds_path):
+        GDRIVE_CREDENTIALS_FILE: str | None = _resolved_gdrive_creds_path
     else:
         logger.warning(
-            "service_account_file '%s' configured in [gdrive] but not found on disk. "
-            "Google Drive uploads will be unavailable.",
-            _resolved_sa_path,
+            "Google Drive credentials file '%s' configured in [gdrive] but not found on "
+            "disk. Drive features will be unavailable.",
+            _resolved_gdrive_creds_path,
         )
-        GDRIVE_SERVICE_ACCOUNT_FILE = None
+        GDRIVE_CREDENTIALS_FILE = None
 else:
-    GDRIVE_SERVICE_ACCOUNT_FILE = None
+    GDRIVE_CREDENTIALS_FILE = None
+
+# Backward-compatible alias for older imports. The configured file may now be
+# either a service-account key or an OAuth2 authorized-user credentials file.
+GDRIVE_SERVICE_ACCOUNT_FILE: str | None = GDRIVE_CREDENTIALS_FILE
 
 GDRIVE_FOLDER_ID: str | None = GDRIVE_CONFIG.get("folder_id") or None

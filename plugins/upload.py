@@ -19,7 +19,7 @@ from pyrogram.types import (
     Message,
 )
 
-from core.config import GDRIVE_FOLDER_ID, GDRIVE_SERVICE_ACCOUNT_FILE, UPLOAD_MODE
+from core.config import GDRIVE_CREDENTIALS_FILE, GDRIVE_FOLDER_ID, UPLOAD_MODE
 from core.filters import admin_filter
 from core.handler import command, on_callback_query
 from core.message import SafeCallbackQuery, SafeMessage
@@ -851,11 +851,12 @@ async def upload_command(client: Client, message: SafeMessage) -> None:
     filtered_args = message.args
 
     # Validate Google Drive configuration early when -gd is requested.
-    if dest == "gd" and GDRIVE_SERVICE_ACCOUNT_FILE is None:
+    if dest == "gd" and GDRIVE_CREDENTIALS_FILE is None:
         await message.reply_text(
             "❌ **Google Drive is not configured.**\n\n"
-            "Add a `[gdrive]` section with `service_account_file` and `folder_id` "
-            "to `config.toml`, then restart the bot."
+            "Add a `[gdrive]` section with `credentials_file` and `folder_id` "
+            "to `config.toml`, then restart the bot. The credentials file may "
+            "be either an OAuth2 authorized-user JSON or a service-account key."
         )
         return
 
@@ -1534,11 +1535,12 @@ async def gdlist_command(client: Client, message: SafeMessage) -> None:
     """
     _ = client  # required by handler signature; unused here
 
-    if GDRIVE_SERVICE_ACCOUNT_FILE is None:
+    if GDRIVE_CREDENTIALS_FILE is None:
         await message.reply_text(
             "❌ **Google Drive is not configured.**\n\n"
-            "Add a `[gdrive]` section with `service_account_file` and `folder_id` "
-            "to `config.toml`, then restart the bot."
+            "Add a `[gdrive]` section with `credentials_file` and `folder_id` "
+            "to `config.toml`, then restart the bot. The credentials file may "
+            "be either an OAuth2 authorized-user JSON or a service-account key."
         )
         return
 
@@ -1677,11 +1679,12 @@ async def gddel_command(client: Client, message: SafeMessage) -> None:
     """
     _ = client  # required by handler signature; unused here
 
-    if GDRIVE_SERVICE_ACCOUNT_FILE is None:
+    if GDRIVE_CREDENTIALS_FILE is None:
         await message.reply_text(
             "❌ **Google Drive is not configured.**\n\n"
-            "Add a `[gdrive]` section with `service_account_file` to `config.toml`, "
-            "then restart the bot."
+            "Add a `[gdrive]` section with `credentials_file` to `config.toml`, "
+            "then restart the bot. The credentials file may be either an "
+            "OAuth2 authorized-user JSON or a service-account key."
         )
         return
 
