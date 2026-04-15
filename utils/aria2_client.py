@@ -13,6 +13,7 @@ from typing import Literal, TypedDict, cast
 
 import aiohttp
 
+from core.config import DOWNLOAD_DIR
 from core.message import SafeMessage
 from utils.fileio import file_exists, read_bytes
 
@@ -82,8 +83,8 @@ async def start_daemon() -> None:
     a warning is logged and ``ARIA2_AVAILABLE`` remains ``False``.
 
     The daemon listens only on localhost (``--rpc-listen-all=false``) to
-    prevent network exposure.  Downloads land in the existing ``downloads/``
-    directory.
+    prevent network exposure. Downloads land in the configured download
+    directory prepared during bot startup.
 
     Returns:
         None
@@ -96,16 +97,13 @@ async def start_daemon() -> None:
         ARIA2_AVAILABLE = False
         return
 
-    downloads_dir = os.path.join(os.getcwd(), "downloads")
-    await asyncio.to_thread(os.makedirs, downloads_dir, exist_ok=True)
-
     try:
         _process = await asyncio.create_subprocess_exec(
             aria2c_bin,
             "--enable-rpc=true",
             "--rpc-listen-all=false",
             "--rpc-listen-port=6800",
-            f"--dir={downloads_dir}",
+            f"--dir={DOWNLOAD_DIR}",
             "--allow-overwrite=true",
             "--auto-file-renaming=true",
             "--split=8",
@@ -151,8 +149,8 @@ async def stop_daemon() -> None:
 
     1. Force-removes all active and waiting downloads via RPC.
     2. Purges completed / errored / removed results from aria2's memory.
-    3. Deletes orphaned ``.aria2`` control files from the top-level
-       ``downloads/`` directory.
+    3. Deletes orphaned ``.aria2`` control files from the configured
+       download directory.
 
     Each step is individually guarded so that errors in one step do not
     prevent the remaining steps or the final process termination.
@@ -228,9 +226,9 @@ async def stop_daemon() -> None:
             logger.warning("Unexpected error during aria2 RPC cleanup: %s", exc)
 
     # ------------------------------------------------------------------
-    # 2. Delete orphaned .aria2 control files from downloads/
+    # 2. Delete orphaned .aria2 control files from the configured download dir
     # ------------------------------------------------------------------
-    downloads_dir = os.path.join(os.getcwd(), "downloads")
+    downloads_dir = DOWNLOAD_DIR
 
     def _delete_aria2_files() -> int:
         count = 0

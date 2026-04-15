@@ -108,9 +108,9 @@ async def _download_torrent_file(url: str) -> str:
 async def aria_command(client: Client, message: SafeMessage) -> None:
     """Starts an aria2c download from a magnet link, torrent URL, or document attachment.
 
-    The file is saved to ``downloads/`` and its local path is sent as a
-    reply on completion.  Use ``/upload`` to forward the file to Telegram
-    or Google Drive afterwards.
+    The file is saved to the configured download directory and its local path
+    is sent as a reply on completion. Use ``/upload`` to forward the file to
+    Telegram or Google Drive afterwards.
 
     Args:
         client: Active bot client.

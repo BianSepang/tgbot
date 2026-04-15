@@ -4,9 +4,25 @@ import logging
 import os
 import sys
 import tomllib
+from pathlib import Path
 from typing import TypedDict, cast
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_config_path(raw_path: str) -> Path:
+    """Resolves a config-defined filesystem path against the bot cwd."""
+
+    expanded = Path(raw_path).expanduser()
+    if expanded.is_absolute():
+        return expanded.resolve()
+    return (Path.cwd() / expanded).resolve()
+
+
+def ensure_runtime_dirs() -> None:
+    """Creates runtime-managed directories required by the bot."""
+
+    DOWNLOAD_DIR_PATH.mkdir(parents=True, exist_ok=True)
 
 
 class BotConfig(TypedDict, total=False):
@@ -17,6 +33,8 @@ class BotConfig(TypedDict, total=False):
     bot_token: str
     admins: list[int]
     upload_mode: str
+    download_dir: str
+    DOWNLOAD_DIR: str
 
 
 class YtdlConfig(TypedDict, total=False):
@@ -52,6 +70,9 @@ API_HASH: str | None = BOT_CONFIG_TYPED.get("api_hash")
 BOT_TOKEN: str | None = BOT_CONFIG_TYPED.get("bot_token")
 ADMIN_IDS: list[int] = list(BOT_CONFIG_TYPED.get("admins", []))
 UPLOAD_MODE: str = BOT_CONFIG_TYPED.get("upload_mode", "document")
+_raw_download_dir = BOT_CONFIG_TYPED.get("download_dir") or BOT_CONFIG_TYPED.get("DOWNLOAD_DIR")
+DOWNLOAD_DIR_PATH: Path = _resolve_config_path(_raw_download_dir or "downloads")
+DOWNLOAD_DIR: str = str(DOWNLOAD_DIR_PATH)
 
 if not all([API_ID, API_HASH, BOT_TOKEN]):
     logger.error("API_ID, API_HASH, or BOT_TOKEN is missing in config.toml.")

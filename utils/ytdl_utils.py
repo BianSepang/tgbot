@@ -15,12 +15,12 @@ from typing import TypedDict, cast
 
 import yt_dlp
 
-from core.config import YTDL_COOKIES_FILE
+from core.config import DOWNLOAD_DIR_PATH, YTDL_COOKIES_FILE
 from utils.fileio import file_exists, remove_file
 
 logger = logging.getLogger(__name__)
 
-_DOWNLOADS_DIR = Path("downloads").resolve()
+_DOWNLOADS_DIR = DOWNLOAD_DIR_PATH
 
 
 def _cookies_opts() -> dict[str, str]:
@@ -975,7 +975,7 @@ async def download_video(
     options: YdlOptions = {
         "format": format_id,
         # Use media ID (not title) to prevent path-traversal via crafted titles.
-        "outtmpl": "downloads/%(id)s.%(ext)s",
+        "outtmpl": str(_DOWNLOADS_DIR / "%(id)s.%(ext)s"),
         "restrictfilenames": True,
         "quiet": True,
         "no_warnings": True,

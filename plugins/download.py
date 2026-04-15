@@ -39,8 +39,6 @@ STATUS_POLL_INTERVAL_SECONDS: float = 3.0
 STATUS_EDIT_INTERVAL_SECONDS: float = 5.0
 _PANEL_HEADER: str = "📋 **Downloads**"
 
-os.makedirs("downloads", exist_ok=True)
-
 
 def _entry_to_status(entry: DownloadEntry) -> StatusEntry:
     """Converts a ``DownloadEntry`` to a generic ``StatusEntry`` for panel rendering.
@@ -124,8 +122,9 @@ async def _monitor_download(
     """Polls aria2c for a single download and drives its lifecycle.
 
     Updates the ``DownloadEntry`` in the chat state and refreshes the
-    consolidated status panel.  On completion the downloaded file is left in
-    ``downloads/`` and the user is notified of its local path.
+    consolidated status panel. On completion the downloaded file is left in
+    the configured download directory and the user is notified of its local
+    path.
 
     Args:
         client: Active bot client.
@@ -373,7 +372,7 @@ async def _monitor_download(
     "download",
     category="Media",
     description=(
-        "Download a file via aria2c to the local downloads/ folder. "
+        "Download a file via aria2c to the configured download directory. "
         "Use /upload to send it to Telegram or Google Drive afterwards."
     ),
     plugin="download",
@@ -383,9 +382,9 @@ async def _monitor_download(
 async def download_command(client: Client, message: SafeMessage) -> None:
     """Starts an aria2c download for the given URL.
 
-    The file is saved to ``downloads/`` and its local path is sent as a
-    reply on completion.  Use ``/upload`` to forward the file to Telegram
-    or Google Drive afterwards.
+    The file is saved to the configured download directory and its local path
+    is sent as a reply on completion. Use ``/upload`` to forward the file to
+    Telegram or Google Drive afterwards.
 
     Args:
         client: Active bot client.

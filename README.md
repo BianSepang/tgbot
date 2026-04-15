@@ -57,6 +57,7 @@ api_hash = "your-api-hash"
 bot_token = "123456789:your-bot-token"
 admins = [123456789]
 upload_mode = "document"
+download_dir = "downloads"
 ```
 
 4. Start the bot:
@@ -76,6 +77,8 @@ The bot reads `config.toml` at startup and exits immediately if required values 
 - `bot_token`: Bot token from `@BotFather`
 - `admins`: Telegram user IDs allowed to use admin-only commands
 - `upload_mode`: `"document"` or `"smart"`
+- `download_dir`: directory used for downloads and temporary upload staging
+  The config loader also accepts `DOWNLOAD_DIR` as an alias.
 
 `upload_mode = "smart"` makes Telegram uploads try media-aware send methods such as photo, video, or audio. `"document"` always sends raw files.
 
@@ -151,7 +154,7 @@ Notes:
 
 ### Media
 
-- `/download <url>` or `/dl <url>` — download a direct file into `downloads/`
+- `/download <url>` or `/dl <url>` — download a direct file into the configured `download_dir`
 - `/aria <magnet|torrent-url>` — download a magnet or torrent via `aria2c`
 - `/ytdl <url or search query>` — interactive YouTube downloader/search flow
 - `/cancel <id|all>` — cancel an active download or upload
@@ -168,7 +171,7 @@ Notes:
 
 ### Admin Media / Drive
 
-- `/upload` — upload a replied file, a local path in `downloads/`, or a URL
+- `/upload` — upload a replied file, a local path in the configured `download_dir`, or a URL
 - `/upload -gd ...` — upload to Google Drive instead of Telegram
 - `/upload -tg ...` — explicitly upload to Telegram
 - `/gdlist [search]` or `/gdl [search]` — list configured Drive folder contents
@@ -176,7 +179,7 @@ Notes:
 
 ## Typical Workflows
 
-Download a file, then send it back to Telegram:
+Download a file, then send it back to Telegram (assuming the default `download_dir = "downloads"`):
 
 ```text
 /download https://example.com/file.zip
@@ -203,7 +206,7 @@ Download a torrent or magnet:
 
 ## Runtime Notes
 
-- The bot creates and uses `downloads/` for downloaded files.
+- The bot creates `download_dir` on startup and uses it for downloads and temporary upload staging.
 - SQLite state is stored in `bot_state.db`.
 - `aria2c` is started automatically on launch if the binary is available.
 - If `aria2c` is missing, the bot still starts, but aria-backed commands stay unavailable.

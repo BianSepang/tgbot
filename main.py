@@ -11,7 +11,7 @@ from pyrogram import Client
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, RPCError
 
-from core.config import API_HASH, API_ID, BOT_TOKEN
+from core.config import API_HASH, API_ID, BOT_TOKEN, DOWNLOAD_DIR, ensure_runtime_dirs
 from core.handler import register_handlers
 from plugins import load_plugins
 from utils.aria2_client import start_daemon, stop_daemon
@@ -69,6 +69,13 @@ async def _startup(app: Client) -> None:
     Returns:
         None
     """
+    try:
+        await asyncio.to_thread(ensure_runtime_dirs)
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to prepare download directory '{DOWNLOAD_DIR}': {exc}"
+        ) from exc
+
     try:
         await init_db()
     except Exception as exc:

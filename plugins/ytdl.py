@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import os
 import time
 import urllib.parse
 import uuid
@@ -17,6 +16,7 @@ from pyrogram.types import (
 )
 from yt_dlp.utils import DownloadError
 
+from core.config import DOWNLOAD_DIR_PATH
 from core.handler import command, on_callback_query
 from core.message import SafeCallbackQuery, SafeMessage
 from utils import aria2_client as _aria2
@@ -47,8 +47,6 @@ from utils.ytdl_utils import (
 logger = logging.getLogger(__name__)
 
 STATUS_UPDATE_INTERVAL_SECONDS: float = 5.0
-
-os.makedirs("downloads", exist_ok=True)
 
 
 async def _validate_session_owner(
@@ -690,8 +688,6 @@ async def _download_via_aria2c(
         RuntimeError: When an aria2c download reports a terminal error.
         OSError: When postprocessing (ffmpeg) fails to produce an output file.
     """
-    from pathlib import Path
-
     extract_result: ExtractResult = await extract_for_aria2(
         url,
         format_id,
@@ -716,8 +712,7 @@ async def _download_via_aria2c(
             stream["filename"],
         )
 
-    downloads_dir = Path("downloads").resolve()
-    stream_paths = [str(downloads_dir / s["filename"]) for s in streams]
+    stream_paths = [str(DOWNLOAD_DIR_PATH / s["filename"]) for s in streams]
 
     try:
         await _monitor_aria2_downloads(

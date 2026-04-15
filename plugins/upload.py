@@ -19,7 +19,12 @@ from pyrogram.types import (
     Message,
 )
 
-from core.config import GDRIVE_CREDENTIALS_FILE, GDRIVE_FOLDER_ID, UPLOAD_MODE
+from core.config import (
+    DOWNLOAD_DIR_PATH,
+    GDRIVE_CREDENTIALS_FILE,
+    GDRIVE_FOLDER_ID,
+    UPLOAD_MODE,
+)
 from core.filters import admin_filter
 from core.handler import command, on_callback_query
 from core.message import SafeCallbackQuery, SafeMessage
@@ -54,10 +59,12 @@ from utils.ytdl_utils import extract_video_thumbnail, ffprobe_metadata, validate
 
 logger = logging.getLogger(__name__)
 
-# Path to the downloads directory, resolved at import time.
-_DOWNLOADS_DIR: Path = Path("downloads").resolve()
-
-os.makedirs("downloads", exist_ok=True)
+# Path to the configured download directory, resolved at import time.
+_DOWNLOADS_DIR: Path = DOWNLOAD_DIR_PATH
+try:
+    _DOWNLOAD_DIR_HINT = str(_DOWNLOADS_DIR.relative_to(Path.cwd()))
+except ValueError:
+    _DOWNLOAD_DIR_HINT = str(_DOWNLOADS_DIR)
 
 _STATUS_EDIT_INTERVAL_SECONDS: float = 10.0
 _URL_POLL_INTERVAL_SECONDS: float = 3.0
@@ -90,6 +97,22 @@ class _GdlistSession(TypedDict):
 
 # Maps short_id → gdlist session for active /gdlist pagination contexts.
 _gdlist_sessions: dict[str, _GdlistSession] = {}
+
+
+def _resolve_path_in_download_dir(raw_path: str) -> Path | None:
+    """Resolves a user-supplied path and confines it to the download dir."""
+
+    requested = Path(raw_path).expanduser()
+    candidates = [requested] if requested.is_absolute() else [
+        (Path.cwd() / requested),
+        (_DOWNLOADS_DIR / requested),
+    ]
+
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved == _DOWNLOADS_DIR or resolved.is_relative_to(_DOWNLOADS_DIR):
+            return resolved
+    return None
 
 
 def _build_gdlist_text(
@@ -825,10 +848,10 @@ async def cancel_upload(chat_id: int, upload_id: str) -> bool:
     category="Media",
     description=(
         "Upload a file or folder to Telegram (default) or Google Drive with -gd flag. "
-        "Supports reply to file, local path/folder in downloads/, or URL."
+        "Supports reply to file, local path/folder in the configured download directory, or URL."
     ),
     plugin="upload",
-    usage="[-gd|-tg] [reply to file | <path in downloads/> | <folder in downloads/> | <https://url>]",
+    usage="[-gd|-tg] [reply to file | <path in download_dir> | <folder in download_dir> | <https://url>]",
     extra_filters=admin_filter,
 )
 async def upload_command(client: Client, message: SafeMessage) -> None:
@@ -865,11 +888,11 @@ async def upload_command(client: Client, message: SafeMessage) -> None:
         await message.reply_text(
             "**Usage:**\n"
             "• Reply to a file with `/upload` → uploads to Telegram\n"
-            "• `/upload downloads/filename.ext` → uploads file to Telegram\n"
-            "• `/upload downloads/folder_name` → uploads folder contents to Telegram\n"
+            f"• `/upload {_DOWNLOAD_DIR_HINT}/filename.ext` → uploads file to Telegram\n"
+            f"• `/upload {_DOWNLOAD_DIR_HINT}/folder_name` → uploads folder contents to Telegram\n"
             "• `/upload https://example.com/file.zip` → downloads then uploads to Telegram\n"
             "• `/upload -gd` _(with any of the above)_ → uploads to Google Drive\n"
-            "• `/upload -gd downloads/folder_name` → mirrors folder tree to Google Drive\n"
+            f"• `/upload -gd {_DOWNLOAD_DIR_HINT}/folder_name` → mirrors folder tree to Google Drive\n"
             "• `/upload -tg` _(with any of the above)_ → uploads to Telegram (explicit)\n"
         )
         return
@@ -1132,12 +1155,12 @@ async def _run_upload(
 
             else:
                 # ── Local path mode ───────────────────────────────────────────
-                requested = (_DOWNLOADS_DIR.parent / path_arg).resolve()
+                requested = _resolve_path_in_download_dir(path_arg)
 
-                if not requested.is_relative_to(_DOWNLOADS_DIR):
+                if requested is None:
                     await status_msg.edit_text(
-                        "❌ **Invalid path.** Only files inside the `downloads/` "
-                        "directory are permitted."
+                        "❌ **Invalid path.** Only files inside the configured "
+                        "download directory are permitted."
                     )
                     return
 

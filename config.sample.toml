@@ -25,6 +25,11 @@ admins = [123456789]
 #   "smart"    — auto-detect media type (photo, video, audio, etc.)
 upload_mode = "document"
 
+# [OPTIONAL] Directory used for bot downloads and temporary upload staging.
+# This path is created automatically when the bot starts.
+# The bot also accepts the legacy/alias key `DOWNLOAD_DIR`.
+download_dir = "downloads"
+
 
 [ytdl]
 # [OPTIONAL] Path to a Netscape-format cookies.txt file forwarded to
