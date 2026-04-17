@@ -171,7 +171,7 @@ async def stop_daemon() -> None:
             def _handle_cleanup_rpc_error(action: str, exc: BaseException) -> None:
                 nonlocal rpc_cleanup_available
                 if _is_expected_shutdown_disconnect(exc):
-                    if rpc_cleanup_available:
+                    if rpc_cleanup_available and gids:
                         logger.info(
                             "aria2 RPC cleanup ended early during shutdown while %s: "
                             "daemon is already disconnecting (%s)",

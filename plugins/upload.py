@@ -3,7 +3,6 @@
 import asyncio
 import logging
 import mimetypes
-import os
 import re
 import time
 import uuid
@@ -103,10 +102,14 @@ def _resolve_path_in_download_dir(raw_path: str) -> Path | None:
     """Resolves a user-supplied path and confines it to the download dir."""
 
     requested = Path(raw_path).expanduser()
-    candidates = [requested] if requested.is_absolute() else [
-        (Path.cwd() / requested),
-        (_DOWNLOADS_DIR / requested),
-    ]
+    candidates = (
+        [requested]
+        if requested.is_absolute()
+        else [
+            (Path.cwd() / requested),
+            (_DOWNLOADS_DIR / requested),
+        ]
+    )
 
     for candidate in candidates:
         resolved = candidate.resolve()
@@ -892,7 +895,7 @@ async def upload_command(client: Client, message: SafeMessage) -> None:
             f"• `/upload {_DOWNLOAD_DIR_HINT}/folder_name` → uploads folder contents to Telegram\n"
             "• `/upload https://example.com/file.zip` → downloads then uploads to Telegram\n"
             "• `/upload -gd` _(with any of the above)_ → uploads to Google Drive\n"
-            f"• `/upload -gd {_DOWNLOAD_DIR_HINT}/folder_name` → mirrors folder tree to Google Drive\n"
+            f"• `/upload -gd {_DOWNLOAD_DIR_HINT}/folder_name` → mirrors folder to Google Drive\n"
             "• `/upload -tg` _(with any of the above)_ → uploads to Telegram (explicit)\n"
         )
         return
