@@ -2,21 +2,29 @@
 
 import asyncio
 import ipaddress
-import json
 import logging
 import os
 import re
 import shutil
+import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from pathlib import Path
 from typing import TypedDict, cast
 
 import yt_dlp
+from pyrogram import Client
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardButtonBuy
 
 from core.config import DOWNLOAD_DIR_PATH, YTDL_COOKIES_FILE
-from utils.fileio import file_exists, remove_file
+from core.message import SafeCallbackQuery
+from utils import aria2_client as _aria2
+from utils.download_upload import StatusEntry
+from utils.fileio import file_exists, remove_file, write_bytes
+from utils.media_utils import ffprobe_metadata, process_thumbnail
+from utils.path_utils import find_file_by_extensions, require_path_within
+from utils.upload_helpers import MediaType, TelegramUploadMetadata, send_telegram_media
 
 logger = logging.getLogger(__name__)
 
@@ -49,303 +57,121 @@ _VIDEO_EXTENSIONS: list[str] = [
     ".ts",
 ]
 
-# Thumbnail post-processing limits required by Telegram.
-_THUMBNAIL_EXTENSIONS: list[str] = [".jpg", ".jpeg", ".webp", ".png"]
-_THUMB_MAX_DIM: int = 320
-_THUMB_MAX_BYTES: int = 200 * 1024
 
-
-async def _find_file_by_extensions(
-    base_path: str,
-    extensions: list[str],
-) -> str | None:
-    """Searches for an existing file by trying each extension against a base path.
+def _title_from_info(info: Mapping[str, object]) -> str:
+    """Returns the best-effort media title from yt-dlp metadata.
 
     Args:
-        base_path: File path without an extension (stem only).
-        extensions: Ordered list of extensions to try (e.g. ``[".mp4", ".webm"]``).
+        info: yt-dlp metadata mapping.
 
     Returns:
-        The first matching path that exists on disk, or ``None`` if no match.
+        Media title, or ``"Unknown Media"`` when absent.
     """
-    for ext in extensions:
-        candidate = base_path + ext
-        if await file_exists(candidate):
-            return candidate
+    return str(info.get("title", "Unknown Media"))
+
+
+def _performer_from_info(info: Mapping[str, object]) -> str | None:
+    """Returns the most useful performer label from yt-dlp metadata.
+
+    Args:
+        info: yt-dlp metadata mapping.
+
+    Returns:
+        Artist, uploader, or channel name, in that order, or ``None``.
+    """
+    for key in ("artist", "uploader", "channel"):
+        raw_value = info.get(key)
+        if isinstance(raw_value, str) and raw_value:
+            return raw_value
     return None
 
 
-class MediaMetadata(TypedDict):
-    """Metadata returned by :func:`ffprobe_metadata`.
-
-    Attributes:
-        duration: Duration in seconds, or ``None`` when unavailable.
-        width: Video frame width in pixels, or ``None`` for audio-only files.
-        height: Video frame height in pixels, or ``None`` for audio-only files.
-        title: Title tag from the container metadata, or ``None``.
-        performer: Artist / performer tag, or ``None``.
-    """
-
-    duration: int | None
-    width: int | None
-    height: int | None
-    title: str | None
-    performer: str | None
-
-
-async def ffprobe_metadata(file_path: str) -> MediaMetadata:
-    """Extracts duration, dimensions, and audio tags from a media file via ffprobe.
-
-    Uses ``shutil.which`` to detect ffprobe at runtime; returns all ``None``
-    values gracefully when ffprobe is unavailable or the probe fails.
+def _track_title_from_info(info: Mapping[str, object], *, fallback_title: str) -> str:
+    """Returns the track title from yt-dlp metadata or a fallback title.
 
     Args:
-        file_path: Absolute path to the media file to probe.
+        info: yt-dlp metadata mapping.
+        fallback_title: Title used when no explicit track name exists.
 
     Returns:
-        A :class:`MediaMetadata` dict with ``"duration"``, ``"width"``,
-        ``"height"``, ``"title"``, and ``"performer"`` keys; each value is
-        ``None`` when not available or on any probe failure.
+        Track title string.
     """
-    result: MediaMetadata = {
-        "duration": None,
-        "width": None,
-        "height": None,
-        "title": None,
-        "performer": None,
-    }
-    ffprobe_bin = await asyncio.to_thread(shutil.which, "ffprobe")
-    if not ffprobe_bin:
-        return result
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            ffprobe_bin,
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_streams",
-            "-show_format",
-            file_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
-        except TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return result
-        if proc.returncode != 0:
-            return result
-        data: object = json.loads(stdout.decode())
-        if not isinstance(data, dict):
-            return result
-        fmt = data.get("format")
-        if isinstance(fmt, dict):
-            dur_str = fmt.get("duration")
-            if isinstance(dur_str, str):
-                try:
-                    result["duration"] = int(float(dur_str))
-                except ValueError:
-                    pass
-            tags = fmt.get("tags")
-            if isinstance(tags, dict):
-                raw_title = tags.get("title") or tags.get("TITLE")
-                if isinstance(raw_title, str) and raw_title.strip():
-                    result["title"] = raw_title.strip()
-                raw_artist = (
-                    tags.get("artist")
-                    or tags.get("ARTIST")
-                    or tags.get("album_artist")
-                    or tags.get("ALBUM_ARTIST")
-                )
-                if isinstance(raw_artist, str) and raw_artist.strip():
-                    result["performer"] = raw_artist.strip()
-        streams = data.get("streams")
-        if isinstance(streams, list):
-            for stream in streams:
-                if not isinstance(stream, dict):
-                    continue
-                if stream.get("codec_type") != "video":
-                    continue
-                w = stream.get("width")
-                h = stream.get("height")
-                if isinstance(w, int):
-                    result["width"] = w
-                if isinstance(h, int):
-                    result["height"] = h
-                # Some containers store duration per-stream only.
-                if result["duration"] is None:
-                    dur_str = stream.get("duration")
-                    if isinstance(dur_str, str):
-                        try:
-                            result["duration"] = int(float(dur_str))
-                        except ValueError:
-                            pass
-                break
-    except (OSError, json.JSONDecodeError, ValueError):
-        pass
-    return result
+    raw_track = info.get("track")
+    if isinstance(raw_track, str) and raw_track:
+        return raw_track
+    return fallback_title
 
 
-async def process_thumbnail(media_path: str) -> str | None:
-    """Locates the yt-dlp thumbnail alongside a media file and returns a path
-    suitable for Telegram's ``thumb=`` parameter.
-
-    When Pillow is available the thumbnail is converted to a JPEG with the
-    longest side ≤ 320 px and size ≤ 200 KB, the original source file is
-    deleted, and the processed path is returned.
-
-    When Pillow is **not** available, or when conversion fails, the raw
-    source thumbnail (as written by yt-dlp) is returned directly so that
-    Telegram still receives a thumbnail.  In either fallback case the caller
-    (via the ``finally`` cleanup block) will delete whichever file path is
-    returned.
-
-    The original source thumbnail is always cleaned up inside this function
-    when Pillow processing succeeds, preventing orphaned files.
-
-    The returned path is validated to remain inside ``_DOWNLOADS_DIR``.
+async def _media_dimensions_from_info(
+    info: Mapping[str, object],
+    resolved_path: Path,
+) -> tuple[int | None, int | None, int | None]:
+    """Returns duration and dimensions using yt-dlp metadata with ffprobe fallback.
 
     Args:
-        media_path: Absolute path to the downloaded media file; used to derive
-            the thumbnail filename stem.
+        info: yt-dlp metadata mapping.
+        resolved_path: Final validated media path.
 
     Returns:
-        Absolute path to a thumbnail file for upload, or ``None`` when no
-        thumbnail was written by yt-dlp or the path fails validation.
+        Tuple of ``(duration, width, height)``.
     """
-    base = os.path.splitext(media_path)[0]
-    thumb_src: str | None = await _find_file_by_extensions(
-        base,
-        _THUMBNAIL_EXTENSIONS,
+    raw_duration = info.get("duration")
+    duration: int | None = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
+    raw_width = info.get("width")
+    width: int | None = raw_width if isinstance(raw_width, int) else None
+    raw_height = info.get("height")
+    height: int | None = raw_height if isinstance(raw_height, int) else None
+
+    if duration is None or width is None or height is None:
+        probe = await ffprobe_metadata(str(resolved_path))
+        if duration is None:
+            duration = probe["duration"]
+        if width is None:
+            width = probe["width"]
+        if height is None:
+            height = probe["height"]
+
+    return duration, width, height
+
+
+async def _build_download_result(
+    info: Mapping[str, object],
+    media_path: str | Path,
+    *,
+    fetch_thumbnail: bool = False,
+) -> "DownloadResult":
+    """Builds a normalized download result from yt-dlp metadata and a file path.
+
+    Args:
+        info: yt-dlp metadata mapping.
+        media_path: Downloaded media file path.
+        fetch_thumbnail: Whether to fetch the thumbnail URL before processing.
+
+    Returns:
+        Normalized :class:`DownloadResult` for upload handlers.
+
+    Raises:
+        OSError: If the media path escapes the downloads directory.
+    """
+    resolved = require_path_within(_DOWNLOADS_DIR, media_path, label="downloads directory")
+    if fetch_thumbnail:
+        media_base_path = str(resolved.parent / resolved.stem)
+        await _download_thumbnail_for_info(info, media_base_path)
+
+    title = _title_from_info(info)
+    duration, width, height = await _media_dimensions_from_info(info, resolved)
+
+    return DownloadResult(
+        file_path=str(resolved),
+        title=title,
+        ext=resolved.suffix.lstrip("."),
+        duration=duration,
+        width=width,
+        height=height,
+        performer=_performer_from_info(info),
+        track_title=_track_title_from_info(info, fallback_title=title),
+        thumbnail_path=await process_thumbnail(str(resolved)),
     )
-    if thumb_src is None:
-        return None
-
-    async def _validated(path: str) -> str | None:
-        """Returns ``path`` only if it resolves inside ``_DOWNLOADS_DIR``."""
-        resolved = Path(path).resolve()
-        if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
-            try:
-                await remove_file(path)
-            except OSError:
-                pass
-            return None
-        return str(resolved)
-
-    # --- Pillow path ---
-    try:
-        from PIL import Image  # type: ignore[import-untyped]
-    except ImportError:
-        # Pillow not installed — send the raw source file as-is.
-        return await _validated(thumb_src)
-
-    thumb_dst = base + "_thumb.jpg"
-
-    def _pillow_convert() -> bool:
-        """Runs Pillow thumbnail conversion synchronously.
-
-        Returns:
-            True on success, False on failure.
-        """
-        try:
-            with Image.open(thumb_src) as img:
-                rgb_img = img.convert("RGB")
-                w, h = rgb_img.size
-                if w > _THUMB_MAX_DIM or h > _THUMB_MAX_DIM:
-                    scale = _THUMB_MAX_DIM / max(w, h)
-                    new_size = (int(w * scale), int(h * scale))
-                    rgb_img = rgb_img.resize(new_size, Image.LANCZOS)  # type: ignore[attr-defined]
-                quality = 85
-                while quality >= 20:
-                    rgb_img.save(
-                        thumb_dst,
-                        "JPEG",
-                        quality=quality,
-                        optimize=True,
-                    )
-                    if os.path.getsize(thumb_dst) <= _THUMB_MAX_BYTES:
-                        break
-                    quality -= 10
-        except (OSError, ValueError, RuntimeError):
-            return False
-        return True
-
-    success = await asyncio.to_thread(_pillow_convert)
-    if not success:
-        # Conversion failed — fall back to the raw source file.
-        return await _validated(thumb_src)
-
-    # Conversion succeeded: remove the original source thumbnail now so that
-    # only the processed _thumb.jpg needs cleanup by the caller.
-    if thumb_src != thumb_dst:
-        try:
-            await remove_file(thumb_src)
-        except OSError:
-            pass
-
-    return await _validated(thumb_dst)
-
-
-async def extract_video_thumbnail(media_path: str) -> str | None:
-    """Extracts a thumbnail from a video file using ffmpeg.
-
-    Seeks to the 1-second mark and captures one video frame, scaled to fit
-    within 320 x 320 pixels while preserving the original aspect ratio.  The
-    result is written as ``{stem}_thumb.jpg`` alongside the source file.
-
-    Falls back gracefully (returns ``None``) when ffmpeg is unavailable, when
-    the output path escapes ``_DOWNLOADS_DIR``, or when ffmpeg exits non-zero.
-    The caller is responsible for deleting the returned thumbnail file after use.
-
-    Args:
-        media_path: Absolute path to the video file.
-
-    Returns:
-        Absolute path to the generated JPEG thumbnail, or ``None`` on failure.
-    """
-    ffmpeg_bin = await asyncio.to_thread(shutil.which, "ffmpeg")
-    if not ffmpeg_bin:
-        return None
-
-    base = os.path.splitext(media_path)[0]
-    thumb_dst = base + "_thumb.jpg"
-    resolved_dst = Path(thumb_dst).resolve()
-    if not str(resolved_dst).startswith(str(_DOWNLOADS_DIR)):
-        return None
-
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            ffmpeg_bin,
-            "-y",
-            "-ss",
-            "1",
-            "-i",
-            media_path,
-            "-vf",
-            "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
-            "-vframes",
-            "1",
-            str(resolved_dst),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            await asyncio.wait_for(proc.communicate(), timeout=30)
-        except TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return None
-        if proc.returncode != 0:
-            return None
-    except OSError:
-        return None
-
-    if not await file_exists(str(resolved_dst)):
-        return None
-    return str(resolved_dst)
 
 
 class _DownloadResultOptional(TypedDict, total=False):
@@ -424,6 +250,12 @@ class _AdaptiveStreamError(ValueError):
     Callers catching this error should fall back to yt-dlp's built-in
     downloader which handles HLS and DASH segment concatenation natively.
     """
+
+
+STATUS_UPDATE_INTERVAL_SECONDS: float = 5.0
+
+type RefreshStatusCallback = Callable[[], Coroutine[object, object, None]]
+type UploadProgressCallback = Callable[[int, int], Coroutine[object, object, None]]
 
 
 async def fetch_formats(url: str) -> Mapping[str, object]:
@@ -752,7 +584,7 @@ async def _remux_to_mp4(input_path: str, output_path: str) -> bool:
 
 
 async def _download_thumbnail_for_info(
-    info: dict[str, object],
+    info: Mapping[str, object],
     media_base_path: str,
 ) -> None:
     """Downloads the thumbnail URL from a yt-dlp info dict to disk.
@@ -777,20 +609,24 @@ async def _download_thumbnail_for_info(
 
     thumb_dest = media_base_path + ".jpg"
 
-    def _fetch() -> None:
+    def _fetch() -> bytes | None:
         req = urllib.request.Request(
             thumb_url,
             headers={"User-Agent": "Mozilla/5.0"},
         )
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                data: bytes = resp.read()
-            with open(thumb_dest, "wb") as fh:
-                fh.write(data)
+                return resp.read()
         except (OSError, ValueError):
-            pass
+            return None
 
-    await asyncio.to_thread(_fetch)
+    thumb_bytes = await asyncio.to_thread(_fetch)
+    if thumb_bytes is None:
+        return
+    try:
+        await write_bytes(thumb_dest, thumb_bytes)
+    except OSError:
+        pass
 
 
 async def postprocess_aria2_download(
@@ -890,60 +726,7 @@ async def postprocess_aria2_download(
             raise OSError("No downloaded file found")
         final_path = source
 
-    resolved = Path(final_path).resolve()
-    if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
-        raise OSError(f"Resolved file path escapes downloads directory: {resolved}")
-
-    base_path = os.path.splitext(str(resolved))[0]
-    await _download_thumbnail_for_info(info, base_path)
-    thumbnail_path = await process_thumbnail(str(resolved))
-
-    title = str(info.get("title", "Unknown Media"))
-    ext = os.path.splitext(str(resolved))[1].lstrip(".")
-
-    raw_duration = info.get("duration")
-    duration: int | None = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
-    raw_width = info.get("width")
-    width: int | None = raw_width if isinstance(raw_width, int) else None
-    raw_height = info.get("height")
-    height: int | None = raw_height if isinstance(raw_height, int) else None
-
-    if duration is None or width is None or height is None:
-        probe = await ffprobe_metadata(str(resolved))
-        if duration is None:
-            duration = probe["duration"]
-        if width is None:
-            width = probe["width"]
-        if height is None:
-            height = probe["height"]
-
-    raw_artist = info.get("artist")
-    raw_uploader = info.get("uploader")
-    raw_channel = info.get("channel")
-    performer: str | None = (
-        str(raw_artist)
-        if isinstance(raw_artist, str)
-        else str(raw_uploader)
-        if isinstance(raw_uploader, str)
-        else str(raw_channel)
-        if isinstance(raw_channel, str)
-        else None
-    )
-
-    raw_track = info.get("track")
-    track_title: str | None = str(raw_track) if isinstance(raw_track, str) else title
-
-    return DownloadResult(
-        file_path=str(resolved),
-        title=title,
-        ext=ext,
-        duration=duration,
-        width=width,
-        height=height,
-        performer=performer,
-        track_title=track_title,
-        thumbnail_path=thumbnail_path,
-    )
+    return await _build_download_result(info, final_path, fetch_thumbnail=True)
 
 
 async def download_video(
@@ -1058,7 +841,7 @@ async def download_video(
                 file_path = mp3_path
             else:
                 file_path = (
-                    await _find_file_by_extensions(
+                    await find_file_by_extensions(
                         base_path,
                         _AUDIO_EXTENSIONS,
                     )
@@ -1072,7 +855,7 @@ async def download_video(
             )
             base_path = os.path.splitext(file_path)[0]
             file_path = (
-                await _find_file_by_extensions(
+                await find_file_by_extensions(
                     base_path,
                     _AUDIO_EXTENSIONS,
                 )
@@ -1084,70 +867,9 @@ async def download_video(
             file_path,
         )
         base_path = os.path.splitext(file_path)[0]
-        file_path = await _find_file_by_extensions(base_path, _VIDEO_EXTENSIONS) or file_path
+        file_path = await find_file_by_extensions(base_path, _VIDEO_EXTENSIONS) or file_path
 
-    # Guard against path-traversal: ensure the resolved path stays inside
-    # the downloads directory.
-    resolved = Path(file_path).resolve()
-    if not str(resolved).startswith(str(_DOWNLOADS_DIR)):
-        raise OSError(
-            f"Resolved file path escapes downloads directory: {resolved}",
-        )
-
-    title = str(info.get("title", "Unknown Media"))
-    ext = os.path.splitext(str(resolved))[1].lstrip(".")
-
-    # Extract duration / width / height from yt-dlp info.
-    raw_duration = info.get("duration")
-    duration: int | None = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
-    raw_width = info.get("width")
-    width: int | None = raw_width if isinstance(raw_width, int) else None
-    raw_height = info.get("height")
-    height: int | None = raw_height if isinstance(raw_height, int) else None
-
-    # Fill any remaining gaps with ffprobe.
-    if duration is None or width is None or height is None:
-        probe = await ffprobe_metadata(str(resolved))
-        if duration is None:
-            duration = probe["duration"]
-        if width is None:
-            width = probe["width"]
-        if height is None:
-            height = probe["height"]
-
-    # performer: artist → uploader → channel
-    raw_artist = info.get("artist")
-    raw_uploader = info.get("uploader")
-    raw_channel = info.get("channel")
-    performer: str | None = (
-        str(raw_artist)
-        if isinstance(raw_artist, str)
-        else str(raw_uploader)
-        if isinstance(raw_uploader, str)
-        else str(raw_channel)
-        if isinstance(raw_channel, str)
-        else None
-    )
-
-    # track_title: track → title
-    raw_track = info.get("track")
-    track_title: str | None = str(raw_track) if isinstance(raw_track, str) else title
-
-    # Locate + convert the yt-dlp-written thumbnail.
-    thumbnail_path = await process_thumbnail(str(resolved))
-
-    result: DownloadResult = {
-        "file_path": str(resolved),
-        "title": title,
-        "ext": ext,
-        "duration": duration,
-        "width": width,
-        "height": height,
-        "performer": performer,
-        "track_title": track_title,
-        "thumbnail_path": thumbnail_path,
-    }
-    return result
+    return await _build_download_result(info, file_path)
 
 
 async def fetch_search_results(query: str) -> Mapping[str, object]:
@@ -1302,3 +1024,549 @@ def normalize_acodec(codec: str) -> str:
     if lower.startswith("flac"):
         return "FLAC"
     return codec
+
+
+def raise_if_ytdl_cancelled(
+    cancel_event: asyncio.Event,
+    status_entry: StatusEntry | None = None,
+) -> None:
+    """Raises ``CancelledError`` once an active ytdl operation is cancelled.
+
+    Args:
+        cancel_event: Event set by the cancel command.
+        status_entry: Optional status entry to mark as cancelled first.
+
+    Returns:
+        None
+
+    Raises:
+        asyncio.CancelledError: If the cancellation event has been set.
+    """
+    if not cancel_event.is_set():
+        return
+    if status_entry is not None:
+        status_entry["status"] = "cancelled"
+        status_entry["error_msg"] = ""
+    raise asyncio.CancelledError
+
+
+async def validate_session_owner(
+    query: SafeCallbackQuery,
+    state: Mapping[str, Mapping[str, object]],
+    short_id: str,
+) -> bool:
+    """Checks that the callback user owns the given ytdl session.
+
+    Args:
+        query: Incoming callback query.
+        state: Session dict keyed by short IDs.
+        short_id: Session identifier extracted from callback data.
+
+    Returns:
+        ``True`` when ownership is confirmed, otherwise ``False``.
+    """
+    if short_id not in state:
+        await query.answer("Session expired or invalid.", show_alert=True)
+        return False
+    if not query.from_user:
+        await query.answer("Session expired or invalid.", show_alert=True)
+        return False
+    if state[short_id].get("user_id") != query.from_user.id:
+        await query.answer("This session belongs to another user.", show_alert=True)
+        return False
+    return True
+
+
+def build_video_format_buttons(
+    formats: list[dict[str, object]],
+    short_id: str,
+) -> list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]]:
+    """Builds inline keyboard buttons for available video formats.
+
+    Args:
+        formats: Raw format dicts extracted by yt-dlp.
+        short_id: Session identifier for callback data routing.
+
+    Returns:
+        Nested button list ready for ``InlineKeyboardMarkup``.
+    """
+    best_video: dict[tuple[int, str], dict[str, object]] = {}
+    for fmt in formats:
+        raw_vcodec = fmt.get("vcodec")
+        height = fmt.get("height")
+        if not isinstance(raw_vcodec, str) or raw_vcodec == "none":
+            continue
+        if not isinstance(height, int) or height <= 0:
+            continue
+        norm = normalize_vcodec(raw_vcodec)
+        key = (height, norm)
+        vbr_raw = fmt.get("vbr")
+        vbr = float(vbr_raw) if isinstance(vbr_raw, (int, float)) else 0.0
+        existing = best_video.get(key)
+        if existing is None:
+            best_video[key] = fmt
+        else:
+            existing_vbr_raw = existing.get("vbr")
+            existing_vbr = (
+                float(existing_vbr_raw) if isinstance(existing_vbr_raw, (int, float)) else 0.0
+            )
+            if vbr > existing_vbr:
+                best_video[key] = fmt
+
+    sorted_video = sorted(
+        best_video.values(),
+        key=lambda fmt: (
+            int(height) if isinstance(height := fmt.get("height"), int) else 0,
+            float(vbr) if isinstance(vbr := fmt.get("vbr"), (int, float)) else 0.0,
+        ),
+        reverse=True,
+    )[:8]
+
+    if not sorted_video:
+        return [
+            [
+                InlineKeyboardButton(
+                    "🌟 Best Video+Audio",
+                    callback_data=f"ytdl_dl_{short_id}_best",
+                ),
+            ],
+        ]
+
+    buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
+    for fmt in sorted_video:
+        format_id_val = fmt.get("format_id")
+        if not isinstance(format_id_val, str) or not validate_format_id(format_id_val):
+            continue
+        height_val = fmt["height"]
+        raw_vcodec = fmt.get("vcodec", "")
+        norm_vcodec = normalize_vcodec(str(raw_vcodec)) if raw_vcodec else ""
+        ext_val = fmt.get("ext")
+        vbr_val = fmt.get("vbr")
+
+        label = f"🎬 {height_val}p"
+        if norm_vcodec and norm_vcodec != "none":
+            label += f" • {norm_vcodec}"
+        if isinstance(ext_val, str) and ext_val:
+            label += f" • {ext_val}"
+        if isinstance(vbr_val, (int, float)) and vbr_val > 0:
+            label += f" • {float(vbr_val):.1f} Mbps"
+        if len(label) > 64:
+            label = label[:61] + "..."
+
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    label,
+                    callback_data=f"ytdl_dl_{short_id}_{format_id_val}",
+                ),
+            ],
+        )
+    return buttons
+
+
+def build_audio_format_buttons(
+    formats: list[dict[str, object]],
+    short_id: str,
+) -> list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]]:
+    """Builds inline keyboard buttons for available audio-only formats.
+
+    Args:
+        formats: Raw format dicts extracted by yt-dlp.
+        short_id: Session identifier for callback data routing.
+
+    Returns:
+        Nested button list ready for ``InlineKeyboardMarkup``.
+    """
+    seen_audio: set[tuple[str, int]] = set()
+    audio_formats: list[dict[str, object]] = []
+    for fmt in formats:
+        raw_acodec = fmt.get("acodec")
+        raw_vcodec = fmt.get("vcodec")
+        if not isinstance(raw_acodec, str) or raw_acodec == "none":
+            continue
+        if not isinstance(raw_vcodec, str) or raw_vcodec != "none":
+            continue
+        abr_raw = fmt.get("abr")
+        abr_int = int(abr_raw) if isinstance(abr_raw, (int, float)) else 0
+        norm_acodec = normalize_acodec(raw_acodec)
+        dedup_key = (norm_acodec, abr_int)
+        if dedup_key in seen_audio:
+            continue
+        seen_audio.add(dedup_key)
+        audio_formats.append(fmt)
+
+    audio_formats.sort(
+        key=lambda fmt: float(abr) if isinstance(abr := fmt.get("abr"), (int, float)) else 0.0,
+        reverse=True,
+    )
+
+    if not audio_formats:
+        return [
+            [
+                InlineKeyboardButton(
+                    "🎵 High Quality (MP3)",
+                    callback_data=f"ytdl_dl_{short_id}_bestaudio",
+                ),
+            ],
+        ]
+
+    buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
+    for fmt in audio_formats:
+        format_id_val = fmt.get("format_id")
+        if not isinstance(format_id_val, str):
+            continue
+        raw_acodec = fmt.get("acodec", "")
+        norm_acodec = normalize_acodec(str(raw_acodec)) if raw_acodec else ""
+        abr_val = fmt.get("abr")
+        asr_val = fmt.get("asr")
+        ext_val = fmt.get("ext")
+
+        label = "🎵"
+        if isinstance(abr_val, (int, float)) and abr_val > 0:
+            label += f" {int(abr_val)} kbps"
+        if norm_acodec and norm_acodec != "none":
+            label += f" • {norm_acodec}"
+        if isinstance(asr_val, (int, float)) and asr_val > 0:
+            label += f" • {int(asr_val / 1000)} kHz"
+        if isinstance(ext_val, str) and ext_val:
+            label += f" • .{ext_val}"
+        if len(label) > 64:
+            label = label[:61] + "..."
+
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    label,
+                    callback_data=f"ytdl_dl_{short_id}_{format_id_val}",
+                ),
+            ],
+        )
+    return buttons
+
+
+async def monitor_download_progress(
+    download_future: asyncio.Future[DownloadResult],
+    progress_queue: asyncio.Queue[DownloadProgress],
+    status_entry: StatusEntry,
+    refresh: RefreshStatusCallback,
+    short_id: str,
+    start_time: float,
+) -> DownloadResult:
+    """Drains the progress queue and updates the UI while a yt-dlp download runs.
+
+    Args:
+        download_future: Future wrapping the ``download_video`` executor call.
+        progress_queue: Queue receiving yt-dlp progress payloads.
+        status_entry: Mutable status entry tracking download progress.
+        refresh: Async callable that re-renders the shared status panel.
+        short_id: Session identifier for logging.
+        start_time: Unix timestamp when the download phase started.
+
+    Returns:
+        The completed ``DownloadResult``.
+    """
+    last_terminal_update = 0.0
+    await refresh()
+    logger.info("[%s] phase=downloading", short_id)
+
+    try:
+        while not download_future.done():
+            drained = False
+            while True:
+                try:
+                    update = progress_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+                drained = True
+                for update_key, entry_key in (
+                    ("downloaded_bytes", "current_bytes"),
+                    ("total_bytes", "total_bytes"),
+                    ("speed", "speed"),
+                    ("eta", "eta"),
+                ):
+                    val = update.get(update_key)
+                    if isinstance(val, (int, float)):
+                        status_entry[entry_key] = float(val)  # type: ignore[literal-required]
+
+                if status_entry["total_bytes"] == 0.0:
+                    total_estimate = update.get("total_bytes_estimate")
+                    if isinstance(total_estimate, (int, float)):
+                        status_entry["total_bytes"] = float(total_estimate)
+
+                downloaded = status_entry["current_bytes"]
+                total = status_entry["total_bytes"]
+                status_entry["progress_pct"] = (downloaded * 100.0 / total) if total > 0 else 0.0
+                status_entry["elapsed"] = time.time() - start_time
+
+            now = time.time()
+            if drained:
+                await refresh()
+
+            if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
+                logger.info(
+                    "[%s] phase=downloading progress=%.1f%% downloaded=%.2fMB",
+                    short_id,
+                    status_entry["progress_pct"],
+                    status_entry["current_bytes"] / (1024 * 1024),
+                )
+                last_terminal_update = now
+
+            await asyncio.sleep(0.2)
+
+        return cast(DownloadResult, await download_future)
+    except asyncio.CancelledError:
+        if not download_future.done():
+            download_future.cancel()
+            try:
+                await download_future
+            except (asyncio.CancelledError, Exception):
+                pass
+        raise
+
+
+async def monitor_aria2_downloads(
+    gids: list[str],
+    status_entry: StatusEntry,
+    refresh: RefreshStatusCallback,
+    short_id: str,
+    start_time: float,
+) -> None:
+    """Polls aria2c for a set of GIDs and updates the shared status entry.
+
+    Args:
+        gids: aria2c download GIDs to monitor.
+        status_entry: Mutable status entry used for progress display.
+        refresh: Async callable that re-renders the shared status panel.
+        short_id: Session identifier for log context.
+        start_time: Unix timestamp when the download phase started.
+
+    Returns:
+        None
+
+    Raises:
+        RuntimeError: When any aria2c download reports an error or removal.
+    """
+    last_terminal_update = 0.0
+    await refresh()
+
+    while True:
+        total_bytes = 0.0
+        completed_bytes = 0.0
+        total_speed = 0.0
+        all_done = True
+
+        for gid in gids:
+            try:
+                status = await _aria2.tell_status(gid)
+            except Exception:
+                all_done = False
+                continue
+
+            aria2_status = str(status.get("status", ""))
+            if aria2_status == "error":
+                err_msg = (
+                    str(status.get("errorMessage", ""))
+                    or f"error code {status.get('errorCode', '?')}"
+                )
+                raise RuntimeError(f"aria2c download error: {err_msg}")
+            if aria2_status == "removed":
+                raise RuntimeError("aria2c download was removed externally")
+
+            if aria2_status != "complete":
+                all_done = False
+
+            total_bytes += int(status.get("totalLength", 0))
+            completed_bytes += int(status.get("completedLength", 0))
+            total_speed += int(status.get("downloadSpeed", 0))
+
+        status_entry["current_bytes"] = completed_bytes
+        status_entry["total_bytes"] = total_bytes
+        status_entry["speed"] = total_speed
+        status_entry["eta"] = (
+            (total_bytes - completed_bytes) / total_speed
+            if total_speed > 0 and total_bytes > completed_bytes
+            else 0.0
+        )
+        status_entry["progress_pct"] = (
+            (completed_bytes * 100.0 / total_bytes) if total_bytes > 0 else 0.0
+        )
+        status_entry["elapsed"] = time.time() - start_time
+
+        now = time.time()
+        if not all_done:
+            await refresh()
+
+        if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
+            logger.info(
+                "[%s] aria2c progress=%.1f%% speed=%.2f MB/s",
+                short_id,
+                status_entry["progress_pct"],
+                total_speed / (1024 * 1024),
+            )
+            last_terminal_update = now
+
+        if all_done:
+            status_entry["current_bytes"] = total_bytes
+            status_entry["total_bytes"] = total_bytes
+            status_entry["speed"] = 0.0
+            status_entry["eta"] = 0.0
+            status_entry["progress_pct"] = 100.0
+            status_entry["elapsed"] = time.time() - start_time
+            await refresh()
+            return
+
+        await asyncio.sleep(2.0)
+
+
+async def download_via_aria2c(
+    url: str,
+    format_id: str,
+    is_audio: bool,
+    convert_to_mp3: bool,
+    convert_to_mp4: bool,
+    status_entry: StatusEntry,
+    refresh: RefreshStatusCallback,
+    short_id: str,
+    start_time: float,
+) -> DownloadResult:
+    """Extracts stream URLs, downloads via aria2c RPC, and postprocesses them.
+
+    Args:
+        url: Source media URL.
+        format_id: yt-dlp format selector string.
+        is_audio: Whether the result should be treated as audio.
+        convert_to_mp3: Whether to transcode audio output to MP3.
+        convert_to_mp4: Whether to remux video output to MP4.
+        status_entry: Mutable status entry used for progress display.
+        refresh: Async callable that re-renders the shared status panel.
+        short_id: Session identifier for log context.
+        start_time: Unix timestamp when the download phase started.
+
+    Returns:
+        Completed download result ready for Telegram upload.
+    """
+    extract_result: ExtractResult = await extract_for_aria2(
+        url,
+        format_id,
+        is_audio,
+        convert_to_mp3,
+        convert_to_mp4,
+    )
+    streams = extract_result["streams"]
+
+    gids: list[str] = []
+    for stream in streams:
+        gid = await _aria2.add_uri(
+            stream["url"],
+            headers=stream["headers"] or None,
+            out=stream["filename"],
+        )
+        gids.append(gid)
+        logger.info(
+            "[%s] aria2c queued gid=%s filename=%s",
+            short_id,
+            gid,
+            stream["filename"],
+        )
+
+    stream_paths = [str(DOWNLOAD_DIR_PATH / stream["filename"]) for stream in streams]
+
+    async def _cleanup_partial_downloads() -> None:
+        for gid in gids:
+            try:
+                await _aria2.remove_download(gid)
+            except Exception:
+                pass
+        for path in stream_paths:
+            try:
+                await remove_file(path)
+            except OSError:
+                pass
+
+    try:
+        await monitor_aria2_downloads(
+            gids,
+            status_entry,
+            refresh,
+            short_id,
+            start_time,
+        )
+    except asyncio.CancelledError:
+        await _cleanup_partial_downloads()
+        raise
+    except Exception:
+        await _cleanup_partial_downloads()
+        raise
+
+    await refresh()
+    logger.info("[%s] phase=postprocessing", short_id)
+
+    return await postprocess_aria2_download(
+        extract_result=extract_result,
+        downloaded_paths=stream_paths,
+        is_audio=is_audio,
+        convert_to_mp3=convert_to_mp3,
+        convert_to_mp4=convert_to_mp4,
+    )
+
+
+async def send_download_result(
+    client: Client,
+    *,
+    chat_id: int,
+    file_path: str,
+    file_name: str,
+    title: str,
+    thumbnail_path: str | None,
+    is_audio: bool,
+    duration: int | None,
+    performer: str | None,
+    track_title: str | None,
+    width: int | None,
+    height: int | None,
+    reply_to_message_id: int | None,
+    progress: UploadProgressCallback,
+) -> None:
+    """Uploads a completed ytdl result to Telegram with reply fallback.
+
+    Args:
+        client: Active bot client.
+        chat_id: Destination chat identifier.
+        file_path: Downloaded local file path.
+        file_name: Filename to expose in Telegram.
+        title: Media title for the caption.
+        thumbnail_path: Optional thumbnail file path.
+        is_audio: Whether the payload should be sent as audio.
+        duration: Media duration in seconds.
+        performer: Audio performer tag.
+        track_title: Audio track title.
+        width: Video width in pixels.
+        height: Video height in pixels.
+        reply_to_message_id: Optional message ID to reply to.
+        progress: Upload progress callback.
+
+    Returns:
+        None
+    """
+    media_type: MediaType = "audio" if is_audio else "video"
+    metadata: TelegramUploadMetadata = {
+        "duration": duration if duration is not None else 0,
+        "width": width if width is not None else 0,
+        "height": height if height is not None else 0,
+        "performer": performer,
+        "track_title": track_title,
+        "thumbnail_path": thumbnail_path,
+    }
+    caption_prefix = "🎵" if is_audio else "🎥"
+    await send_telegram_media(
+        client,
+        chat_id=chat_id,
+        file_path=Path(file_path),
+        file_name=file_name,
+        caption=f"{caption_prefix} **{title}**",
+        media_type=media_type,
+        progress=progress,
+        metadata=metadata,
+        reply_to_message_id=reply_to_message_id,
+    )

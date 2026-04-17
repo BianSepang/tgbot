@@ -11,13 +11,14 @@ import asyncio
 import json
 import mimetypes
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TypedDict
 
 import aiohttp
 
-from utils.fileio import close_file, open_binary, read_text, seek_and_read
+from utils.fileio import close_file, file_size, open_binary, read_text, seek_and_read
 
 _SCOPES: list[str] = [
     "https://www.googleapis.com/auth/drive.file",
@@ -35,6 +36,8 @@ _JWT_GRANT_TYPE: str = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 _REFRESH_TOKEN_GRANT_TYPE: str = "refresh_token"
 _DRIVE_UPLOAD_URL: str = "https://www.googleapis.com/upload/drive/v3/files"
 _DRIVE_FILES_URL: str = "https://www.googleapis.com/drive/v3/files"
+_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
+_UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
 
 # Exponential back-off delays (seconds) between retries — 5 sleeps = 6 total attempts.
 _BACKOFF_DELAYS: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0)
@@ -46,6 +49,38 @@ _TOKEN_REFRESH_MARGIN: int = 60
 _cached_token: str = ""
 _token_expiry: float = 0.0
 _token_lock: asyncio.Lock = asyncio.Lock()
+
+type ProgressCallback = Callable[[int, int], Coroutine[object, object, None]]
+
+
+def _authorization_headers(access_token: str) -> dict[str, str]:
+    """Builds the standard Drive Authorization header.
+
+    Args:
+        access_token: Valid OAuth 2.0 Bearer token.
+
+    Returns:
+        Header mapping containing the bearer token.
+    """
+    return {"Authorization": f"Bearer {access_token}"}
+
+
+@asynccontextmanager
+async def _authorized_session(
+    *,
+    client_timeout: aiohttp.ClientTimeout = _REQUEST_TIMEOUT,
+) -> AsyncIterator[tuple[aiohttp.ClientSession, dict[str, str]]]:
+    """Creates an ``aiohttp`` session and yields it with auth headers.
+
+    Args:
+        client_timeout: Timeout configuration for the session.
+
+    Yields:
+        Tuple of ``(session, authorization_headers)``.
+    """
+    async with aiohttp.ClientSession(timeout=client_timeout) as session:
+        token = await _get_access_token(session)
+        yield session, _authorization_headers(token)
 
 
 class _LoadedCredentials(TypedDict):
@@ -224,7 +259,7 @@ async def _refresh_service_account_token(
     async with session.post(
         token_uri,
         data={"grant_type": _JWT_GRANT_TYPE, "assertion": assertion},
-        timeout=aiohttp.ClientTimeout(total=30),
+        timeout=_REQUEST_TIMEOUT,
     ) as resp:
         if resp.status != 200:
             body = await resp.text()
@@ -261,7 +296,7 @@ async def _refresh_authorized_user_token(
             "client_secret": _require_string_field(credentials, "client_secret", label),
             "refresh_token": _require_string_field(credentials, "refresh_token", label),
         },
-        timeout=aiohttp.ClientTimeout(total=30),
+        timeout=_REQUEST_TIMEOUT,
     ) as resp:
         if resp.status != 200:
             body = await resp.text()
@@ -435,7 +470,7 @@ async def upload_to_drive(
     file_name: str,
     mime_type: str | None = None,
     folder_id: str | None = None,
-    progress_callback: Callable[[int, int], Coroutine[Any, Any, None]] | None = None,
+    progress_callback: ProgressCallback | None = None,
     cancel_event: asyncio.Event | None = None,
 ) -> DriveFileResult:
     """Uploads a local file to Google Drive using a resumable multipart upload.
@@ -477,12 +512,8 @@ async def upload_to_drive(
         guessed, _ = mimetypes.guess_type(str(resolved_path))
         resolved_mime = guessed or "application/octet-stream"
 
-    total_bytes: int = resolved_path.stat().st_size
-    timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
-
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        token = await _get_access_token(session)
-
+    total_bytes = await file_size(resolved_path)
+    async with _authorized_session(client_timeout=_UPLOAD_TIMEOUT) as (session, auth_headers):
         # ── Step 1: Initiate the resumable upload session ──────────────────
         file_metadata: dict[str, object] = {"name": file_name}
         if resolved_folder_id:
@@ -496,7 +527,7 @@ async def upload_to_drive(
                 "fields": "id,name,webViewLink,size",
             },
             headers={
-                "Authorization": f"Bearer {token}",
+                **auth_headers,
                 "X-Upload-Content-Type": resolved_mime,
                 "X-Upload-Content-Length": str(total_bytes),
             },
@@ -559,56 +590,23 @@ async def set_public_permission(file_id: str) -> None:
         RuntimeError: When Google Drive is not configured.
         aiohttp.ClientResponseError: On Drive API errors.
     """
-    timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        token = await _get_access_token(session)
-        async with session.post(
+    async with (
+        _authorized_session() as (session, auth_headers),
+        session.post(
             f"{_DRIVE_FILES_URL}/{file_id}/permissions",
             params={"supportsAllDrives": "true", "fields": "id"},
-            headers={"Authorization": f"Bearer {token}"},
+            headers=auth_headers,
             json={"type": "anyone", "role": "reader"},
-        ) as resp:
-            if resp.status not in (200, 201):
-                body = await resp.text()
-                raise aiohttp.ClientResponseError(
-                    resp.request_info,
-                    resp.history,
-                    status=resp.status,
-                    message=body[:300],
-                )
-
-
-async def get_shareable_link(file_id: str) -> str:
-    """Fetches the public web-view link for a Drive file.
-
-    Args:
-        file_id: The Drive file identifier.
-
-    Returns:
-        The ``webViewLink`` URL string, or an empty string when unavailable.
-
-    Raises:
-        RuntimeError: When Google Drive is not configured.
-        aiohttp.ClientResponseError: On Drive API errors.
-    """
-    timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        token = await _get_access_token(session)
-        async with session.get(
-            f"{_DRIVE_FILES_URL}/{file_id}",
-            params={"fields": "webViewLink", "supportsAllDrives": "true"},
-            headers={"Authorization": f"Bearer {token}"},
-        ) as resp:
-            if resp.status != 200:
-                body = await resp.text()
-                raise aiohttp.ClientResponseError(
-                    resp.request_info,
-                    resp.history,
-                    status=resp.status,
-                    message=body[:300],
-                )
-            result: dict[str, str] = await resp.json()  # type: ignore[assignment]
-            return result.get("webViewLink", "")
+        ) as resp,
+    ):
+        if resp.status not in (200, 201):
+            body = await resp.text()
+            raise aiohttp.ClientResponseError(
+                resp.request_info,
+                resp.history,
+                status=resp.status,
+                message=body[:300],
+            )
 
 
 async def list_drive_folder(
@@ -665,18 +663,18 @@ async def list_drive_folder(
     if page_token is not None:
         params["pageToken"] = page_token
 
-    timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        token = await _get_access_token(session)
-        async with session.get(
+    async with (
+        _authorized_session() as (session, auth_headers),
+        session.get(
             _DRIVE_FILES_URL,
             params=params,
-            headers={"Authorization": f"Bearer {token}"},
-        ) as resp:
-            if resp.status != 200:
-                body = await resp.text()
-                raise RuntimeError(f"Drive list failed ({resp.status}): {body[:300]}")
-            data: dict[str, object] = await resp.json()
+            headers=auth_headers,
+        ) as resp,
+    ):
+        if resp.status != 200:
+            body = await resp.text()
+            raise RuntimeError(f"Drive list failed ({resp.status}): {body[:300]}")
+        data: dict[str, object] = await resp.json()
 
     raw_files_obj: object = data.get("files", [])
     items: list[DriveListItem] = []
@@ -732,25 +730,25 @@ async def create_drive_folder(
     if resolved_parent:
         metadata["parents"] = [resolved_parent]
 
-    timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        token = await _get_access_token(session)
-        async with session.post(
+    async with (
+        _authorized_session() as (session, auth_headers),
+        session.post(
             _DRIVE_FILES_URL,
             params={
                 "supportsAllDrives": "true",
                 "fields": "id",
             },
-            headers={"Authorization": f"Bearer {token}"},
+            headers=auth_headers,
             json=metadata,
-        ) as resp:
-            if resp.status not in (200, 201):
-                body = await resp.text()
-                raise RuntimeError(
-                    f"Failed to create Drive folder '{folder_name}': {resp.status} {body[:300]}"
-                )
-            result: dict[str, str] = await resp.json()  # type: ignore[assignment]
-            return result["id"]
+        ) as resp,
+    ):
+        if resp.status not in (200, 201):
+            body = await resp.text()
+            raise RuntimeError(
+                f"Failed to create Drive folder '{folder_name}': {resp.status} {body[:300]}"
+            )
+        result: dict[str, str] = await resp.json()  # type: ignore[assignment]
+        return result["id"]
 
 
 async def delete_drive_file(file_id: str) -> tuple[str, str]:
@@ -777,11 +775,7 @@ async def delete_drive_file(file_id: str) -> tuple[str, str]:
             permission to access or delete the item (HTTP 403).
         RuntimeError: On any other non-2xx response from the Drive API.
     """
-    timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        token = await _get_access_token(session)
-        headers = {"Authorization": f"Bearer {token}"}
-
+    async with _authorized_session() as (session, headers):
         # ── Step 1: Fetch metadata before deletion ──────────────────────────
         async with session.get(
             f"{_DRIVE_FILES_URL}/{file_id}",

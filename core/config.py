@@ -1,7 +1,6 @@
 """Loads and validates runtime bot configuration from TOML."""
 
 import logging
-import os
 import sys
 import tomllib
 from pathlib import Path
@@ -10,6 +9,24 @@ from typing import TypedDict, cast
 logger = logging.getLogger(__name__)
 
 _DEFAULT_STATUS_MESSAGE_EDIT_INTERVAL_SECONDS: float = 10.0
+_CONFIG_PATH = Path("config.toml")
+
+
+def _load_config() -> dict[str, object]:
+    """Loads and parses ``config.toml`` from disk.
+
+    Returns:
+        Parsed top-level TOML mapping.
+    """
+    try:
+        with _CONFIG_PATH.open("rb") as config_file:
+            return cast(dict[str, object], tomllib.load(config_file))
+    except FileNotFoundError:
+        logger.error("%s not found. Please create one based on the sample.", _CONFIG_PATH.name)
+        sys.exit(1)
+    except tomllib.TOMLDecodeError:
+        logger.error("Invalid %s format.", _CONFIG_PATH.name)
+        sys.exit(1)
 
 
 def _get_positive_float(
@@ -58,6 +75,43 @@ def _resolve_config_path(raw_path: str) -> Path:
     return (Path.cwd() / expanded).resolve()
 
 
+def _resolve_optional_existing_file(
+    raw_path: str | None,
+    *,
+    setting_name: str,
+    missing_hint: str,
+    warn_if_missing: bool = True,
+) -> str | None:
+    """Resolves an optional configured file path when it exists on disk.
+
+    Args:
+        raw_path: File path from configuration, or None when unset.
+        setting_name: Full dotted config key used in warning messages.
+        missing_hint: Extra guidance appended to missing-file warnings.
+        warn_if_missing: Whether to log a warning when the file is absent.
+
+    Returns:
+        Absolute path string when the file exists, otherwise None.
+    """
+    if raw_path is None:
+        return None
+
+    resolved_path = _resolve_config_path(raw_path)
+    if resolved_path.is_file():
+        return str(resolved_path)
+
+    if warn_if_missing:
+        section, _, key = setting_name.partition(".")
+        logger.warning(
+            "%s '%s' configured in [%s] but not found on disk. %s",
+            key or setting_name,
+            resolved_path,
+            section or "config",
+            missing_hint,
+        )
+    return None
+
+
 def ensure_runtime_dirs() -> None:
     """Creates runtime-managed directories required by the bot."""
 
@@ -91,16 +145,7 @@ class GdriveConfig(TypedDict, total=False):
     folder_id: str
 
 
-# Load configuration
-try:
-    with open("config.toml", "rb") as f:
-        config = tomllib.load(f)
-except FileNotFoundError:
-    logger.error("config.toml not found. Please create one based on the sample.")
-    sys.exit(1)
-except tomllib.TOMLDecodeError:
-    logger.error("Invalid config.toml format.")
-    sys.exit(1)
+config = _load_config()
 
 BOT_CONFIG = config.get("bot", {})
 BOT_CONFIG_TYPED = cast(BotConfig, BOT_CONFIG)
@@ -129,37 +174,26 @@ if not ADMIN_IDS:
 YTDL_CONFIG: YtdlConfig = cast(YtdlConfig, config.get("ytdl", {}))
 
 _raw_cookies_path: str = YTDL_CONFIG.get("cookies_file", "cookies.txt")
-_resolved_cookies_path: str = os.path.abspath(_raw_cookies_path)
-
-if os.path.isfile(_resolved_cookies_path):
-    YTDL_COOKIES_FILE: str | None = _resolved_cookies_path
-else:
-    if YTDL_CONFIG.get("cookies_file") is not None:
-        logger.warning(
-            "cookies_file '%s' configured in [ytdl] but not found on disk. "
-            "yt-dlp will run without cookies.",
-            _resolved_cookies_path,
-        )
-    YTDL_COOKIES_FILE = None
+YTDL_COOKIES_FILE: str | None = _resolve_optional_existing_file(
+    _raw_cookies_path,
+    setting_name="ytdl.cookies_file",
+    missing_hint="yt-dlp will run without cookies.",
+    warn_if_missing=YTDL_CONFIG.get("cookies_file") is not None,
+)
 
 GDRIVE_CONFIG: GdriveConfig = cast(GdriveConfig, config.get("gdrive", {}))
 
-_raw_gdrive_creds_path: str | None = GDRIVE_CONFIG.get("credentials_file") or GDRIVE_CONFIG.get(
-    "service_account_file"
+_raw_gdrive_creds_path: str | None = GDRIVE_CONFIG.get("credentials_file")
+_gdrive_setting_name = "gdrive.credentials_file"
+if _raw_gdrive_creds_path is None:
+    _raw_gdrive_creds_path = GDRIVE_CONFIG.get("service_account_file")
+    _gdrive_setting_name = "gdrive.service_account_file"
+
+GDRIVE_CREDENTIALS_FILE: str | None = _resolve_optional_existing_file(
+    _raw_gdrive_creds_path,
+    setting_name=_gdrive_setting_name,
+    missing_hint="Drive features will be unavailable.",
 )
-if _raw_gdrive_creds_path is not None:
-    _resolved_gdrive_creds_path: str = os.path.abspath(_raw_gdrive_creds_path)
-    if os.path.isfile(_resolved_gdrive_creds_path):
-        GDRIVE_CREDENTIALS_FILE: str | None = _resolved_gdrive_creds_path
-    else:
-        logger.warning(
-            "Google Drive credentials file '%s' configured in [gdrive] but not found on "
-            "disk. Drive features will be unavailable.",
-            _resolved_gdrive_creds_path,
-        )
-        GDRIVE_CREDENTIALS_FILE = None
-else:
-    GDRIVE_CREDENTIALS_FILE = None
 
 # Backward-compatible alias for older imports. The configured file may now be
 # either a service-account key or an OAuth2 authorized-user credentials file.

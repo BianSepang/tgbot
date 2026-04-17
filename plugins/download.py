@@ -16,14 +16,17 @@ from utils.aria2_client import (
     DownloadEntry,
     add_uri,
     bt_name_from_aria2,
+    cleanup_download_status_entry,
     dirpath_from_aria2,
     filename_from_aria2,
     filepath_from_aria2,
     get_chat_state,
     health_check,
     is_available,
+    refresh_chat_status_panel,
     refresh_status_message,
     remove_download,
+    replace_status_panel,
     tell_status,
 )
 from utils.download_upload import cleanup_file
@@ -257,34 +260,14 @@ async def _monitor_download(
             if file_path and await file_exists(file_path):
                 await cleanup_file(file_path, logger)
 
-        # Remove finished entry and task handle; if last, finalize the panel.
-        final_msg: SafeMessage | None = None
-        async with state.lock:
-            state.entries.pop(gid, None)
-            state.tasks.pop(gid, None)
-            if state.entries or state.generic_entries:
-                # Force an immediate edit so the list reflects the removal.
-                state.last_edit = 0.0
-                try:
-                    await refresh_status_message(client, chat_id, state)
-                except ConnectionError:
-                    pass
-            elif state.status_message is not None:
-                final_msg = state.status_message
-                state.status_message = None
-                try:
-                    await final_msg.edit_text(
-                        "✅ All downloads finished.",
-                    )
-                except ConnectionError:
-                    final_msg = None  # Skip the deferred delete below.
-
-        if final_msg is not None:
-            try:
-                await asyncio.sleep(5.0)
-                await final_msg.delete()
-            except (ConnectionError, asyncio.CancelledError):
-                pass
+        await cleanup_download_status_entry(
+            client,
+            chat_id,
+            state,
+            entry_id=gid,
+            final_text="✅ All downloads finished.",
+            final_delete_delay=5.0,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -381,22 +364,12 @@ async def download_command(client: Client, message: SafeMessage) -> None:
     state = get_chat_state(chat_id)
     async with state.lock:
         state.entries[gid] = entry
-        # Delete the existing status message so the new one becomes a reply
-        # to the /download command, keeping the status anchored to the request.
-        if state.status_message is not None:
-            try:
-                await state.status_message.delete()
-            except Exception:
-                pass
-            state.status_message = None
-        # Force immediate send for the new addition.
-        state.last_edit = 0.0
-        await refresh_status_message(
-            client,
-            chat_id,
-            state,
-            reply_to_message_id=message.id,
-        )
+    await replace_status_panel(
+        client,
+        chat_id,
+        state,
+        reply_to_message_id=message.id,
+    )
 
     # Spawn a per-GID monitoring task and store the handle for cancellation.
     state.tasks[gid] = asyncio.create_task(_monitor_download(client, chat_id, gid))
@@ -542,8 +515,7 @@ async def cancel_command(client: Client, message: SafeMessage) -> None:
             async with state.lock:
                 if full_gid_dl in state.entries:
                     state.entries[full_gid_dl]["status"] = "cancelled"
-                state.last_edit = 0.0
-                await refresh_status_message(client, chat_id, state)
+            await refresh_chat_status_panel(client, chat_id, state, force=True)
         return
 
     if generic_task is None:
@@ -649,5 +621,4 @@ async def _cancel_all(
             for gid in no_task_gids:
                 if gid in state.entries:
                     state.entries[gid]["status"] = "cancelled"
-            state.last_edit = 0.0
-            await refresh_status_message(client, chat_id, state)
+        await refresh_chat_status_panel(client, chat_id, state, force=True)

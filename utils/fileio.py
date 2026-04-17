@@ -38,6 +38,22 @@ async def is_file(path: str | Path) -> bool:
     return await asyncio.to_thread(os.path.isfile, path)
 
 
+async def file_size(path: str | Path) -> int:
+    """Returns the size of a file in bytes without blocking the event loop.
+
+    Args:
+        path: Filesystem path whose size should be returned.
+
+    Returns:
+        File size in bytes.
+
+    Raises:
+        FileNotFoundError: When the file does not exist.
+        OSError: On other filesystem errors.
+    """
+    return await asyncio.to_thread(os.path.getsize, path)
+
+
 async def remove_file(path: str | Path) -> None:
     """Removes a file from the filesystem.
 
@@ -117,6 +133,27 @@ async def read_bytes(path: str | Path) -> bytes:
             return fh.read()
 
     return await asyncio.to_thread(_read)
+
+
+async def write_bytes(path: str | Path, content: bytes) -> None:
+    """Writes binary content to a file without blocking the event loop.
+
+    Args:
+        path: Path to the binary file to write.
+        content: Full byte payload to write into the file.
+
+    Returns:
+        None
+
+    Raises:
+        OSError: On write errors.
+    """
+
+    def _write() -> None:
+        with open(path, "wb") as fh:
+            fh.write(content)
+
+    await asyncio.to_thread(_write)
 
 
 async def open_binary(path: str | Path) -> BinaryIO:

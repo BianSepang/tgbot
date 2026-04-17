@@ -848,3 +848,159 @@ async def refresh_status_message(
             )
         )
     state.last_edit = now
+
+
+async def refresh_chat_status_panel(
+    client: Client,
+    chat_id: int,
+    state: ChatDownloadState,
+    *,
+    force: bool = False,
+    reply_to_message_id: int | None = None,
+) -> None:
+    """Refreshes the shared chat status panel while handling lock ownership.
+
+    Args:
+        client: Active bot client.
+        chat_id: Target chat identifier.
+        state: Per-chat download/task state.
+        force: When ``True``, bypass the edit-rate gate for this refresh.
+        reply_to_message_id: Optional message ID used when a fresh panel must
+            be created.
+
+    Returns:
+        None
+    """
+    async with state.lock:
+        if force:
+            state.last_edit = 0.0
+        await refresh_status_message(
+            client,
+            chat_id,
+            state,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+
+async def replace_status_panel(
+    client: Client,
+    chat_id: int,
+    state: ChatDownloadState,
+    *,
+    reply_to_message_id: int | None = None,
+) -> None:
+    """Deletes the current status panel, if any, and sends a fresh one.
+
+    Args:
+        client: Active bot client.
+        chat_id: Target chat identifier.
+        state: Per-chat download/task state.
+        reply_to_message_id: Optional message ID used for the fresh panel.
+
+    Returns:
+        None
+    """
+    async with state.lock:
+        if state.status_message is not None:
+            try:
+                await state.status_message.delete()
+            except Exception:
+                pass
+            state.status_message = None
+        state.last_edit = 0.0
+        await refresh_status_message(
+            client,
+            chat_id,
+            state,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+
+async def cleanup_generic_status_entry(
+    client: Client,
+    chat_id: int,
+    state: ChatDownloadState,
+    *,
+    entry_id: str,
+    task_id: str | None = None,
+) -> None:
+    """Removes a generic task entry and refreshes or deletes the panel.
+
+    Args:
+        client: Active bot client.
+        chat_id: Target chat identifier.
+        state: Per-chat download/task state.
+        entry_id: Generic entry key to remove from the panel.
+        task_id: Optional generic task key to remove from the registry.
+
+    Returns:
+        None
+    """
+    final_message: SafeMessage | None = None
+    async with state.lock:
+        if task_id is not None:
+            state.generic_tasks.pop(task_id, None)
+        state.generic_entries.pop(entry_id, None)
+        if not state.entries and not state.generic_entries and state.status_message is not None:
+            final_message = state.status_message
+            state.status_message = None
+        elif state.generic_entries or state.entries:
+            state.last_edit = 0.0
+            try:
+                await refresh_status_message(client, chat_id, state)
+            except Exception:
+                pass
+    if final_message is not None:
+        try:
+            await final_message.delete()
+        except Exception:
+            pass
+
+
+async def cleanup_download_status_entry(
+    client: Client,
+    chat_id: int,
+    state: ChatDownloadState,
+    *,
+    entry_id: str,
+    final_text: str | None = None,
+    final_delete_delay: float | None = None,
+) -> None:
+    """Removes a download entry and updates or retires the shared panel.
+
+    Args:
+        client: Active bot client.
+        chat_id: Target chat identifier.
+        state: Per-chat download/task state.
+        entry_id: Download entry and task key to remove.
+        final_text: Optional text shown before deleting the final panel.
+        final_delete_delay: Optional delay before deleting the final panel.
+
+    Returns:
+        None
+    """
+    final_message: SafeMessage | None = None
+    async with state.lock:
+        state.entries.pop(entry_id, None)
+        state.tasks.pop(entry_id, None)
+        if state.entries or state.generic_entries:
+            state.last_edit = 0.0
+            try:
+                await refresh_status_message(client, chat_id, state)
+            except Exception:
+                pass
+        elif state.status_message is not None:
+            final_message = state.status_message
+            state.status_message = None
+
+    if final_message is None:
+        return
+
+    try:
+        if final_text is not None:
+            await final_message.edit_text(final_text)
+        if final_delete_delay is not None:
+            await asyncio.sleep(final_delete_delay)
+        await final_message.delete()
+    except (ConnectionError, asyncio.CancelledError):
+        pass

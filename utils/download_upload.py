@@ -2,6 +2,7 @@
 
 import logging
 import math
+import time
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -135,6 +136,72 @@ def format_duration(
 # Uses Unicode minus signs (U+2212) instead of ASCII hyphens (U+002D) to
 # avoid Pyrogram's Markdown treating "--text--" as underline formatting.
 _TIME_UNKNOWN: str = "\u2212\u2212:\u2212\u2212"
+
+
+def reset_transfer_status(entry: StatusEntry, *, status: str) -> None:
+    """Resets a status entry for a new transfer phase.
+
+    Args:
+        entry: Mutable status entry to reset.
+        status: New phase label such as ``"downloading"`` or ``"uploading"``.
+
+    Returns:
+        None
+    """
+    entry["status"] = status
+    entry["progress_pct"] = 0.0
+    entry["current_bytes"] = 0.0
+    entry["total_bytes"] = 0.0
+    entry["speed"] = 0.0
+    entry["eta"] = 0.0
+    entry["elapsed"] = 0.0
+    entry["error_msg"] = ""
+    entry["bt_seeders"] = 0
+    entry["bt_leechers"] = 0
+
+
+def update_transfer_status(
+    entry: StatusEntry,
+    *,
+    current: int | float,
+    total: int | float,
+    started_at: float,
+    last_bytes: float,
+    last_tick: float,
+    status: str,
+) -> tuple[float, float]:
+    """Updates progress, rate, and ETA for a transfer status entry.
+
+    Args:
+        entry: Mutable status entry to update.
+        current: Bytes transferred so far.
+        total: Total expected bytes.
+        started_at: Unix timestamp when the transfer phase began.
+        last_bytes: Previously recorded byte count.
+        last_tick: Previously recorded timestamp.
+        status: Transfer phase label to store in the entry.
+
+    Returns:
+        Tuple of ``(current_bytes, now)`` for the caller's next invocation.
+    """
+    now = time.time()
+    tick_delta = now - last_tick
+    elapsed = now - started_at
+    speed = (
+        (float(current) - last_bytes) / tick_delta
+        if tick_delta > 0
+        else (float(current) / elapsed if elapsed > 0 else 0.0)
+    )
+    entry["status"] = status
+    entry["progress_pct"] = (float(current) * 100.0 / float(total)) if total > 0 else 0.0
+    entry["current_bytes"] = float(current)
+    entry["total_bytes"] = float(total)
+    entry["speed"] = speed
+    entry["eta"] = (
+        ((float(total) - float(current)) / speed) if speed > 0 and total > current else 0.0
+    )
+    entry["elapsed"] = elapsed
+    return float(current), now
 
 
 def build_panel_text(entries: list[StatusEntry]) -> str:

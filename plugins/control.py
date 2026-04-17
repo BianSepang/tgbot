@@ -1,33 +1,89 @@
 """Admin-only commands for enabling and disabling commands and plugins."""
 
-import logging
-
 from pyrogram import Client
 
 from core.filters import admin_filter
 from core.handler import command, on_callback_query
 from core.message import SafeCallbackQuery, SafeMessage
 from utils.control_helpers import (
+    ReplyFunc,
+    ToggleAction,
+    ToggleScope,
     ambiguous_keyboard,
-    apply_disable_command,
-    apply_disable_plugin,
-    apply_enable_command,
-    apply_enable_plugin,
+    get_toggle_applier,
+    resolve_target,
+    target_exists,
 )
-from utils.help_registry import COMMAND_PLUGIN_MAP, PLUGIN_COMMANDS_MAP
+from utils.help_registry import PLUGIN_COMMANDS_MAP
 from utils.state_db import (
     PROTECTED_COMMANDS,
     get_all_disabled_commands,
     get_all_disabled_plugins,
 )
 
-logger = logging.getLogger(__name__)
-
 # Callback data format: ctrl_{action}_{scope}_{target}
 #   action : "dis" | "en"
 #   scope  : "cmd" | "plug"
 #   target : lowercase plugin/command name
 _DISAMBIGUATE_PATTERN = r"^ctrl_(dis|en)_(cmd|plug)_([a-z][a-z0-9_]*)$"
+
+
+def _message_reply(message: SafeMessage) -> ReplyFunc:
+    """Builds a reply adapter matching the control helper callback signature.
+
+    Args:
+        message: Incoming command message.
+
+    Returns:
+        Async callable that replies with a single text payload.
+    """
+
+    async def _reply(text: str) -> None:
+        await message.reply_text(text)
+
+    return _reply
+
+
+async def _handle_toggle_request(
+    message: SafeMessage,
+    *,
+    action: ToggleAction,
+    command_name: str,
+    action_word: str,
+) -> None:
+    """Handles shared resolution and dispatch for /enable and /disable.
+
+    Args:
+        message: Incoming command message.
+        action: Callback action code for downstream dispatch.
+        command_name: Command name used in the usage hint.
+        action_word: Human-readable verb shown in the ambiguity prompt.
+
+    Returns:
+        None
+    """
+    args = message.command
+    if len(args) < 2:
+        await message.reply_text(f"**Usage:** `/{command_name} <command|plugin>`")
+        return
+
+    target = args[1].lower()
+    resolution = resolve_target(target)
+    if resolution == "ambiguous":
+        await message.reply_text(
+            (
+                f"⚠️ `{target}` matches both a command and a plugin.\n"
+                f"Which do you want to {action_word}?"
+            ),
+            reply_markup=ambiguous_keyboard(action, target),
+        )
+        return
+    if resolution == "missing":
+        await message.reply_text(f"❌ Unknown command or plugin: `{target}`")
+        return
+
+    scope: ToggleScope = "cmd" if resolution == "command" else "plug"
+    await get_toggle_applier(action, scope)(target, _message_reply(message))
 
 
 @command(
@@ -52,39 +108,12 @@ async def disable_handler(client: Client, message: SafeMessage) -> None:
         None
     """
     del client
-    args = message.command
-    if len(args) < 2:
-        await message.reply_text("**Usage:** `/disable <command|plugin>`")
-        return
-
-    target = args[1].lower()
-    in_cmd = target in COMMAND_PLUGIN_MAP
-    in_plug = target in PLUGIN_COMMANDS_MAP
-
-    if in_cmd and in_plug:
-        await message.reply_text(
-            f"⚠️ `{target}` matches both a command and a plugin.\nWhich do you want to disable?",
-            reply_markup=ambiguous_keyboard("dis", target),
-        )
-        return
-
-    if in_cmd:
-
-        async def _reply_cmd(text: str) -> None:
-            await message.reply_text(text)
-
-        await apply_disable_command(target, _reply_cmd)
-        return
-
-    if in_plug:
-
-        async def _reply_plug(text: str) -> None:
-            await message.reply_text(text)
-
-        await apply_disable_plugin(target, _reply_plug)
-        return
-
-    await message.reply_text(f"❌ Unknown command or plugin: `{target}`")
+    await _handle_toggle_request(
+        message,
+        action="dis",
+        command_name="disable",
+        action_word="disable",
+    )
 
 
 @command(
@@ -109,39 +138,12 @@ async def enable_handler(client: Client, message: SafeMessage) -> None:
         None
     """
     del client
-    args = message.command
-    if len(args) < 2:
-        await message.reply_text("**Usage:** `/enable <command|plugin>`")
-        return
-
-    target = args[1].lower()
-    in_cmd = target in COMMAND_PLUGIN_MAP
-    in_plug = target in PLUGIN_COMMANDS_MAP
-
-    if in_cmd and in_plug:
-        await message.reply_text(
-            f"⚠️ `{target}` matches both a command and a plugin.\nWhich do you want to enable?",
-            reply_markup=ambiguous_keyboard("en", target),
-        )
-        return
-
-    if in_cmd:
-
-        async def _reply_cmd(text: str) -> None:
-            await message.reply_text(text)
-
-        await apply_enable_command(target, _reply_cmd)
-        return
-
-    if in_plug:
-
-        async def _reply_plug(text: str) -> None:
-            await message.reply_text(text)
-
-        await apply_enable_plugin(target, _reply_plug)
-        return
-
-    await message.reply_text(f"❌ Unknown command or plugin: `{target}`")
+    await _handle_toggle_request(
+        message,
+        action="en",
+        command_name="enable",
+        action_word="enable",
+    )
 
 
 @on_callback_query(_DISAMBIGUATE_PATTERN, extra_filters=admin_filter)
@@ -159,39 +161,23 @@ async def ctrl_disambiguate_callback(client: Client, query: SafeCallbackQuery) -
         None
     """
     del client
-    action = query.matches[0].group(1)
-    scope = query.matches[0].group(2)
+    action: ToggleAction = "dis" if query.matches[0].group(1) == "dis" else "en"
+    scope: ToggleScope = "cmd" if query.matches[0].group(2) == "cmd" else "plug"
     target = query.matches[0].group(3)
 
     # Mirror the existence checks from disable_handler / enable_handler so
     # a crafted callback payload cannot insert ghost rows into the DB.
-    if scope == "cmd" and target not in COMMAND_PLUGIN_MAP:
+    if not target_exists(target, scope):
         await query.answer()
-        await query.edit_message_text(f"❌ Unknown command: `/{target}`")
-        return
-    if scope == "plug" and target not in PLUGIN_COMMANDS_MAP:
-        await query.answer()
-        await query.edit_message_text(f"❌ Unknown plugin: `{target}`")
+        label = "command" if scope == "cmd" else "plugin"
+        target_text = f"`/{target}`" if scope == "cmd" else f"`{target}`"
+        await query.edit_message_text(f"❌ Unknown {label}: {target_text}")
         return
 
     async def _reply(text: str) -> None:
         await query.edit_message_text(text)
 
-    match (action, scope):
-        case ("dis", "cmd"):
-            await apply_disable_command(target, _reply)
-        case ("dis", "plug"):
-            await apply_disable_plugin(target, _reply)
-        case ("en", "cmd"):
-            await apply_enable_command(target, _reply)
-        case ("en", "plug"):
-            await apply_enable_plugin(target, _reply)
-        case _:
-            logger.warning(
-                "ctrl_disambiguate_callback: unhandled action=%r scope=%r",
-                action,
-                scope,
-            )
+    await get_toggle_applier(action, scope)(target, _reply)
 
     await query.answer()
 

@@ -91,7 +91,7 @@ async def init_db() -> None:
     await conn.commit()
 
 
-def _is_plugin_all_protected(plugin: str) -> bool:
+def is_plugin_protected(plugin: str) -> bool:
     """Returns True if every primary command in the plugin is protected.
 
     A plugin whose entire command list consists of protected commands can
@@ -195,7 +195,7 @@ async def is_plugin_enabled(plugin: str) -> bool:
     Returns:
         True if the plugin is enabled, False if it has been disabled.
     """
-    if _is_plugin_all_protected(plugin):
+    if is_plugin_protected(plugin):
         return True
     try:
         conn = await _get_conn()
@@ -224,7 +224,7 @@ async def disable_plugin(plugin: str) -> None:
     Returns:
         None
     """
-    if _is_plugin_all_protected(plugin):
+    if is_plugin_protected(plugin):
         return
     conn = await _get_conn()
     await conn.execute(

@@ -1,10 +1,11 @@
 """Business-logic helpers for the admin enable/disable command handlers."""
 
 from collections.abc import Awaitable, Callable
+from typing import Literal
 
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from utils.help_registry import PLUGIN_COMMANDS_MAP
+from utils.help_registry import COMMAND_PLUGIN_MAP, PLUGIN_COMMANDS_MAP
 from utils.state_db import (
     PROTECTED_COMMANDS,
     disable_command,
@@ -13,12 +14,73 @@ from utils.state_db import (
     enable_plugin,
     is_command_enabled,
     is_plugin_enabled,
+    is_plugin_protected,
 )
 
-ReplyFunc = Callable[[str], Awaitable[None]]
+type ReplyFunc = Callable[[str], Awaitable[None]]
+type ToggleAction = Literal["dis", "en"]
+type ToggleScope = Literal["cmd", "plug"]
+type ToggleApplier = Callable[[str, ReplyFunc], Awaitable[None]]
+type TargetResolution = Literal["command", "plugin", "ambiguous", "missing"]
 
 
-def ambiguous_keyboard(action: str, target: str) -> InlineKeyboardMarkup:
+def resolve_target(target: str) -> TargetResolution:
+    """Classifies a control target name against registered commands and plugins.
+
+    Args:
+        target: Lowercase command or plugin candidate.
+
+    Returns:
+        One of ``"command"``, ``"plugin"``, ``"ambiguous"``, or ``"missing"``.
+    """
+    in_command = target in COMMAND_PLUGIN_MAP
+    in_plugin = target in PLUGIN_COMMANDS_MAP
+    if in_command and in_plugin:
+        return "ambiguous"
+    if in_command:
+        return "command"
+    if in_plugin:
+        return "plugin"
+    return "missing"
+
+
+def target_exists(target: str, scope: ToggleScope) -> bool:
+    """Returns whether a target exists within the specified command/plugin scope.
+
+    Args:
+        target: Lowercase command or plugin name.
+        scope: Scope identifier from callback payloads.
+
+    Returns:
+        True if the target exists in the selected scope, else False.
+    """
+    if scope == "cmd":
+        return target in COMMAND_PLUGIN_MAP
+    return target in PLUGIN_COMMANDS_MAP
+
+
+def get_toggle_applier(action: ToggleAction, scope: ToggleScope) -> ToggleApplier:
+    """Returns the state-change helper for a given callback action/scope pair.
+
+    Args:
+        action: ``"dis"`` to disable or ``"en"`` to enable.
+        scope: ``"cmd"`` for commands or ``"plug"`` for plugins.
+
+    Returns:
+        The matching async apply helper.
+    """
+    match (action, scope):
+        case ("dis", "cmd"):
+            return apply_disable_command
+        case ("dis", "plug"):
+            return apply_disable_plugin
+        case ("en", "cmd"):
+            return apply_enable_command
+        case ("en", "plug"):
+            return apply_enable_plugin
+
+
+def ambiguous_keyboard(action: ToggleAction, target: str) -> InlineKeyboardMarkup:
     """Builds a two-button inline keyboard for disambiguating command vs plugin.
 
     Used when the supplied name matches both a registered command and a plugin
@@ -77,11 +139,7 @@ async def apply_disable_plugin(target: str, reply: ReplyFunc) -> None:
     Returns:
         None
     """
-    plugin_cmds = PLUGIN_COMMANDS_MAP.get(target, [])
-    is_protected_plugin = bool(plugin_cmds) and all(
-        cmd in PROTECTED_COMMANDS for cmd in plugin_cmds
-    )
-    if is_protected_plugin:
+    if is_plugin_protected(target):
         await reply(f"❌ Plugin `{target}` is fully protected and cannot be disabled.")
         return
     if not await is_plugin_enabled(target):

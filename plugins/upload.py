@@ -2,8 +2,6 @@
 
 import asyncio
 import logging
-import mimetypes
-import re
 import time
 import uuid
 from pathlib import Path
@@ -11,12 +9,7 @@ from typing import TypedDict
 
 from pyrogram import Client
 from pyrogram.errors import FloodWait
-from pyrogram.types import (
-    InlineKeyboardButton,
-    InlineKeyboardButtonBuy,
-    InlineKeyboardMarkup,
-    Message,
-)
+from pyrogram.types import Message
 
 from core.config import (
     DOWNLOAD_DIR_PATH,
@@ -45,18 +38,57 @@ from utils.download_upload import (
     cleanup_file,
     format_duration,
     format_size,
+    reset_transfer_status,
 )
 from utils.fileio import is_file
 from utils.gdrive_client import (
     DriveFileResult,
-    DriveListItem,
     create_drive_folder,
     delete_drive_file,
     list_drive_folder,
     set_public_permission,
     upload_to_drive,
 )
-from utils.ytdl_utils import extract_video_thumbnail, ffprobe_metadata, validate_url
+from utils.upload_helpers import (
+    MediaType,
+)
+from utils.upload_helpers import (
+    build_gdlist_keyboard as _build_gdlist_keyboard,
+)
+from utils.upload_helpers import (
+    build_gdlist_text as _build_gdlist_text,
+)
+from utils.upload_helpers import (
+    collect_all_subdirs as _collect_all_subdirs,
+)
+from utils.upload_helpers import (
+    collect_folder_files as _collect_folder_files,
+)
+from utils.upload_helpers import (
+    detect_tg_media_type as _detect_tg_media_type,
+)
+from utils.upload_helpers import (
+    make_transfer_progress_callback as _make_transfer_progress_callback,
+)
+from utils.upload_helpers import (
+    media_file_name as _media_file_name,
+)
+from utils.upload_helpers import (
+    probe_telegram_upload_metadata as _probe_telegram_upload_metadata,
+)
+from utils.upload_helpers import (
+    raise_if_cancelled as _raise_if_cancelled,
+)
+from utils.upload_helpers import (
+    resolve_path_in_download_dir as _resolve_path_in_download_dir,
+)
+from utils.upload_helpers import (
+    send_telegram_media as _send_telegram_media,
+)
+from utils.upload_helpers import (
+    tg_message_link as _tg_message_link,
+)
+from utils.ytdl_utils import validate_url
 
 logger = logging.getLogger(__name__)
 
@@ -69,30 +101,6 @@ except ValueError:
 
 _URL_POLL_INTERVAL_SECONDS: float = 3.0
 _FLOODWAIT_MAX_RETRIES: int = 3
-
-
-def _raise_if_cancelled(
-    cancel_event: asyncio.Event,
-    status_entry: StatusEntry | None = None,
-) -> None:
-    """Raises ``CancelledError`` once an upload cancellation has been requested.
-
-    Args:
-        cancel_event: Event set by the cancel command.
-        status_entry: Optional status entry to mark as cancelled before aborting.
-
-    Returns:
-        None
-
-    Raises:
-        asyncio.CancelledError: If the cancel event has been set.
-    """
-    if not cancel_event.is_set():
-        return
-    if status_entry is not None:
-        status_entry["status"] = "cancelled"
-        status_entry["error_msg"] = ""
-    raise asyncio.CancelledError
 
 
 class _GdlistSession(TypedDict):
@@ -117,235 +125,6 @@ class _GdlistSession(TypedDict):
 
 # Maps short_id → gdlist session for active /gdlist pagination contexts.
 _gdlist_sessions: dict[str, _GdlistSession] = {}
-
-
-def _resolve_path_in_download_dir(raw_path: str) -> Path | None:
-    """Resolves a user-supplied path and confines it to the download dir."""
-
-    requested = Path(raw_path).expanduser()
-    candidates = (
-        [requested]
-        if requested.is_absolute()
-        else [
-            (Path.cwd() / requested),
-            (_DOWNLOADS_DIR / requested),
-        ]
-    )
-
-    for candidate in candidates:
-        resolved = candidate.resolve()
-        if resolved == _DOWNLOADS_DIR or resolved.is_relative_to(_DOWNLOADS_DIR):
-            return resolved
-    return None
-
-
-def _build_gdlist_text(
-    items: list[DriveListItem],
-    page_num: int,
-    search: str | None = None,
-) -> str:
-    """Formats a page of Drive listing results into a Telegram Markdown message.
-
-    Produces a tight numbered list where each entry spans three lines:
-    the item number with icon and clickable name, a bold ``ID:`` label with
-    the Drive file ID in monospace, and a bold ``Size:`` label with the
-    human-readable file size (or an em-dash for folders and items without a
-    known binary size).
-
-    Args:
-        items: List of :class:`DriveListItem` dicts to render.
-        page_num: Current 1-based page number shown in the header.
-        search: Active search term to display in the header, or ``None``.
-
-    Returns:
-        A Pyrogram Markdown string ready to be sent as a message.
-    """
-    header = f"📂 **Google Drive** — Page {page_num}"
-    if search is not None:
-        header += f' | Search: "{search}"'
-    lines: list[str] = [header, ""]
-    for n, item in enumerate(items, start=1):
-        is_folder = item["mimeType"] == "application/vnd.google-apps.folder"
-        icon = "📁" if is_folder else "📄"
-        if not is_folder and item["size"]:
-            try:
-                size_str = format_size(int(item["size"]))
-            except ValueError:
-                size_str = "—"
-        else:
-            size_str = "—"
-        lines.append(f"{n}. {icon} [{item['name']}]({item['webViewLink']})")
-        lines.append(f"   **ID:** `{item['id']}`")
-        lines.append(f"   **Size:** {size_str}")
-    return "\n".join(lines)
-
-
-def _build_gdlist_keyboard(
-    short_id: str,
-    next_page_token: str | None,
-    *,
-    has_prev: bool,
-    prev_token: str | None = None,
-) -> InlineKeyboardMarkup | None:
-    """Builds the inline keyboard for /gdlist pagination.
-
-    Returns ``None`` when neither a previous nor a next page exists, so the
-    caller can skip attaching a keyboard entirely.
-
-    Args:
-        short_id: 8-character hex session identifier embedded in callback data.
-        next_page_token: Drive page token for the following page, or ``None``
-            when the current page is the last.
-        has_prev: ``True`` when a previous page is available.
-        prev_token: Drive page token to re-fetch the previous page.  Only
-            used when ``has_prev`` is ``True``; may be ``None`` for page 1.
-
-    Returns:
-        An :class:`InlineKeyboardMarkup` with a single row of Prev / Next
-        buttons, or ``None`` when no navigation is possible.
-    """
-    row: list[InlineKeyboardButton | InlineKeyboardButtonBuy] = []
-    if has_prev:
-        row.append(
-            InlineKeyboardButton(
-                "◀ Prev",
-                callback_data=f"gdlist:prev:{short_id}:{prev_token or ''}",
-            )
-        )
-    if next_page_token is not None:
-        row.append(
-            InlineKeyboardButton(
-                "Next ▶",
-                callback_data=f"gdlist:next:{short_id}:{next_page_token}",
-            )
-        )
-    if not row:
-        return None
-    return InlineKeyboardMarkup([row])
-
-
-def _media_file_name(message: SafeMessage) -> str | None:
-    """Extracts a suitable filename from a media message.
-
-    Tries each media type in priority order and falls back to a
-    unique-ID-based name when no explicit filename is present.
-
-    Args:
-        message: Telegram message that may contain media.
-
-    Returns:
-        A filename string, or ``None`` when the message has no downloadable media.
-    """
-    if message.document:
-        return message.document.file_name or f"{message.document.file_unique_id}"
-    if message.video:
-        return message.video.file_name or f"{message.video.file_unique_id}.mp4"
-    if message.audio:
-        return message.audio.file_name or f"{message.audio.file_unique_id}.mp3"
-    if message.voice:
-        return f"{message.voice.file_unique_id}.ogg"
-    if message.animation:
-        return message.animation.file_name or f"{message.animation.file_unique_id}.gif"
-    if message.photo:
-        return f"{message.photo.file_unique_id}.jpg"
-    if message.video_note:
-        return f"{message.video_note.file_unique_id}.mp4"
-    return None
-
-
-def _detect_tg_media_type(file_path: Path) -> str:
-    """Detects the Telegram send method for a file using MIME type inference.
-
-    Used when ``upload_mode = "smart"`` is configured to select the most
-    appropriate ``send_*`` API call.
-
-    Args:
-        file_path: Path to the file to classify.
-
-    Returns:
-        One of ``"video"``, ``"audio"``, ``"photo"``, or ``"document"``.
-    """
-    mime, _ = mimetypes.guess_type(str(file_path))
-    if mime:
-        if mime.startswith("video/"):
-            return "video"
-        if mime.startswith("audio/"):
-            return "audio"
-        if mime.startswith("image/"):
-            return "photo"
-    return "document"
-
-
-def _tg_message_link(chat_id: int, message_id: int) -> str:
-    """Builds a clickable Telegram deep link to a specific message.
-
-    Strips the ``-100`` prefix from supergroup / channel chat IDs so the
-    resulting URL uses the bare numeric ID as expected by ``t.me/c``.
-
-    Args:
-        chat_id: Telegram chat identifier (may carry the ``-100`` prefix).
-        message_id: Telegram message identifier.
-
-    Returns:
-        A ``https://t.me/c/<chat_id>/<message_id>`` URL string.
-    """
-    raw = str(chat_id)
-    if raw.startswith("-100"):
-        raw = raw[4:]
-    return f"https://t.me/c/{raw}/{message_id}"
-
-
-def _natural_sort_key(path: Path) -> list[int | str]:
-    """Produces a sort key that orders numeric segments numerically.
-
-    Splits the filename into alternating non-digit / digit chunks so that
-    e.g. ``file_2`` sorts before ``file_10``.
-
-    Args:
-        path: File or directory path whose name is to be sorted.
-
-    Returns:
-        A list of ``str`` and ``int`` parts suitable for use as a ``key=``
-        argument in :func:`sorted`.
-    """
-    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", path.name.lower())]
-
-
-def _collect_folder_files(folder_path: Path) -> list[tuple[Path, str]]:
-    """Walks a directory tree depth-first and returns all non-symlink files.
-
-    The tree is traversed alphabetically (case-insensitive) at every level.
-    Symbolic links are skipped to prevent loops and path-escape exploits.
-    Zero-byte files are included in the result list; callers are responsible
-    for deciding whether to skip them.
-
-    Args:
-        folder_path: Absolute path of the root directory to walk.
-
-    Returns:
-        A list of ``(absolute_path, relative_posix_path)`` tuples, ordered
-        depth-first alphabetically.  The relative path is relative to
-        ``folder_path`` and uses forward slashes on all platforms.
-    """
-    results: list[tuple[Path, str]] = []
-
-    def _walk(current: Path, rel_prefix: str) -> None:
-        try:
-            entries = sorted(current.iterdir(), key=_natural_sort_key)
-        except PermissionError:
-            logger.warning("Permission denied reading directory: %s", current)
-            return
-        for entry in entries:
-            if entry.is_symlink():
-                continue
-            rel = f"{rel_prefix}{entry.name}" if rel_prefix else entry.name
-            if entry.is_dir():
-                _walk(entry, f"{rel}/")
-            elif entry.is_file():
-                results.append((entry, rel))
-
-    _walk(folder_path, "")
-    return results
 
 
 async def _upload_folder(
@@ -519,14 +298,7 @@ async def _upload_folder(
 
         # Reset the rolling entry for this file.
         current_entry["filename"] = rel
-        current_entry["status"] = "pending"
-        current_entry["progress_pct"] = 0.0
-        current_entry["current_bytes"] = 0.0
-        current_entry["total_bytes"] = 0.0
-        current_entry["speed"] = 0.0
-        current_entry["eta"] = 0.0
-        current_entry["elapsed"] = 0.0
-        current_entry["error_msg"] = ""
+        reset_transfer_status(current_entry, status="pending")
 
         # Skip zero-byte files with a warning.
         try:
@@ -546,52 +318,16 @@ async def _upload_folder(
         current_entry["total_bytes"] = float(file_size.st_size)
         await _refresh_panel(file_idx, force=True)
 
-        # ── Per-file progress callback ────────────────────────────────────
-        _f_start = time.time()
-        _f_last_state: list[float] = [0.0, _f_start]  # [last_bytes, last_tick]
-
-        async def _file_progress(
-            current: int,
-            total: int,
-            _idx: int = file_idx,
-            _start: float = _f_start,
-            _state: list[float] = _f_last_state,
-        ) -> None:
-            """Updates the rolling StatusEntry during a per-file upload.
-
-            Args:
-                current: Bytes transferred so far.
-                total: Total file size in bytes.
-                _idx: Zero-based file index (bound at definition time via
-                    default argument).
-                _start: Upload start timestamp (bound at definition time).
-                _state: Mutable two-element list ``[last_bytes, last_tick]``
-                    shared between invocations to compute instantaneous speed.
-
-            Returns:
-                None
-            """
-            _raise_if_cancelled(cancel_event, current_entry)
-            now = time.time()
-            tick_delta = now - _state[1]
-            elapsed = now - _start
-            last_bytes = _state[0]
-            speed = (
-                (current - last_bytes) / tick_delta
-                if tick_delta > 0
-                else (current / elapsed if elapsed > 0 else 0.0)
-            )
-            _state[0] = float(current)
-            _state[1] = now
-            pct = current * 100.0 / total if total > 0 else 0.0
-            eta = (total - current) / speed if speed > 0 and total > current else 0.0
-            current_entry["progress_pct"] = pct
-            current_entry["current_bytes"] = float(current)
-            current_entry["total_bytes"] = float(total)
-            current_entry["speed"] = speed
-            current_entry["eta"] = eta
-            current_entry["elapsed"] = elapsed
+        async def _refresh_current_file(_idx: int = file_idx) -> None:
             await _refresh_panel(_idx)
+
+        file_progress = _make_transfer_progress_callback(
+            status_entry=current_entry,
+            cancel_event=cancel_event,
+            refresh=_refresh_current_file,
+            started_at=time.time(),
+            status="uploading",
+        )
 
         try:
             _item_link: str = ""
@@ -605,7 +341,7 @@ async def _upload_folder(
                     file_path=file_abs,
                     file_name=file_name_only,
                     folder_id=parent_id or None,
-                    progress_callback=_file_progress,
+                    progress_callback=file_progress,
                     cancel_event=cancel_event,
                 )
                 _raise_if_cancelled(cancel_event, current_entry)
@@ -615,112 +351,14 @@ async def _upload_folder(
                 # ── Telegram send ───────────────────────────────────────────
                 safe_rel = file_abs.name
                 caption = f"📤 **{rel}**"
-                media_type = (
+                media_type: MediaType = (
                     _detect_tg_media_type(file_abs) if UPLOAD_MODE == "smart" else "document"
                 )
-
-                # Probe metadata and extract thumbnail for video/audio sends.
-                try:
-                    _f_probe = await ffprobe_metadata(str(file_abs))
-                except Exception:
-                    logger.warning("ffprobe failed for '%s'; skipping metadata.", rel)
-                    _f_probe = {
-                        "duration": None,
-                        "width": None,
-                        "height": None,
-                        "title": None,
-                        "performer": None,
-                    }
-                _f_vthumb: str | None = None
-                if media_type == "video":
-                    try:
-                        _f_vthumb = await extract_video_thumbnail(str(file_abs))
-                    except Exception:
-                        logger.warning("Thumbnail extraction failed for '%s'.", rel)
-                _bound_dur: int = _f_probe["duration"] if _f_probe["duration"] is not None else 0
-                _bound_w: int = _f_probe["width"] if _f_probe["width"] is not None else 0
-                _bound_h: int = _f_probe["height"] if _f_probe["height"] is not None else 0
-                _bound_perf: str | None = _f_probe["performer"]
-                _bound_trk: str | None = _f_probe["title"]
-
-                _bound_abs = file_abs
-                _bound_rel = safe_rel
-                _bound_cap = caption
-
-                async def _send_tg(
-                    mt: str,
-                    _fabs: Path = _bound_abs,
-                    _frel: str = _bound_rel,
-                    _fcap: str = _bound_cap,
-                    _fdur: int = _bound_dur,
-                    _fw: int = _bound_w,
-                    _fh: int = _bound_h,
-                    _fperf: str | None = _bound_perf,
-                    _ftrk: str | None = _bound_trk,
-                    _fthumb: str | None = _f_vthumb,
-                ) -> Message | None:
-                    """Sends a file to Telegram using the appropriate send method.
-
-                    Falls back to ``send_document`` when the primary typed send
-                    fails for any reason.
-
-                    Args:
-                        mt: Media type string — ``"video"``, ``"audio"``,
-                            ``"photo"``, or ``"document"``.
-                        _fabs: Absolute file path (bound at definition time).
-                        _frel: Safe relative path used as filename (bound at
-                            definition time).
-                        _fcap: Message caption (bound at definition time).
-                        _fdur: Duration in seconds (bound at definition time).
-                        _fw: Video width in pixels (bound at definition time).
-                        _fh: Video height in pixels (bound at definition time).
-                        _fperf: Performer / artist tag (bound at definition time).
-                        _ftrk: Track title tag (bound at definition time).
-                        _fthumb: Thumbnail file path (bound at definition time).
-
-                    Returns:
-                        The sent Pyrogram ``Message`` object.
-                    """
-                    match mt:
-                        case "video":
-                            return await client.send_video(
-                                chat_id=chat_id,
-                                video=str(_fabs),
-                                file_name=_frel,
-                                caption=_fcap,
-                                duration=_fdur,
-                                width=_fw,
-                                height=_fh,
-                                supports_streaming=True,
-                                thumb=_fthumb,  # pyright: ignore[reportArgumentType]
-                                progress=_file_progress,
-                            )
-                        case "audio":
-                            return await client.send_audio(
-                                chat_id=chat_id,
-                                audio=str(_fabs),
-                                file_name=_frel,
-                                caption=_fcap,
-                                duration=_fdur,
-                                performer=_fperf,  # pyright: ignore[reportArgumentType]
-                                title=_ftrk,  # pyright: ignore[reportArgumentType]
-                                progress=_file_progress,
-                            )
-                        case "photo":
-                            return await client.send_photo(
-                                chat_id=chat_id,
-                                photo=str(_fabs),
-                                caption=_fcap,
-                                progress=_file_progress,
-                            )
-                        case _:
-                            return await client.send_document(
-                                chat_id=chat_id,
-                                document=str(_fabs),
-                                file_name=_frel,
-                                caption=_fcap,
-                                progress=_file_progress,
-                            )
+                metadata = await _probe_telegram_upload_metadata(
+                    file_abs,
+                    display_name=rel,
+                    media_type=media_type,
+                )
 
                 _tg_sent: Message | None = None
                 _fw_attempts: int = 0
@@ -728,15 +366,17 @@ async def _upload_folder(
                     while True:
                         try:
                             _raise_if_cancelled(cancel_event, current_entry)
-                            try:
-                                _tg_sent = await _send_tg(media_type)
-                            except FloodWait:
-                                raise
-                            except Exception:
-                                if media_type != "document":
-                                    _tg_sent = await _send_tg("document")
-                                else:
-                                    raise
+                            _tg_sent = await _send_telegram_media(
+                                client,
+                                chat_id=chat_id,
+                                file_path=file_abs,
+                                file_name=safe_rel,
+                                caption=caption,
+                                media_type=media_type,
+                                progress=file_progress,
+                                metadata=metadata,
+                                fallback_to_document=True,
+                            )
                             _raise_if_cancelled(cancel_event, current_entry)
                             break
                         except FloodWait as fw:
@@ -755,8 +395,9 @@ async def _upload_folder(
                             current_entry["status"] = "uploading"
                             current_entry["error_msg"] = ""
                 finally:
-                    if _f_vthumb is not None:
-                        await cleanup_file(Path(_f_vthumb), logger)
+                    thumbnail_path = metadata["thumbnail_path"]
+                    if thumbnail_path is not None:
+                        await cleanup_file(Path(thumbnail_path), logger)
                 _item_link = _tg_message_link(chat_id, _tg_sent.id) if _tg_sent else ""
 
             total_bytes_done += file_size.st_size
@@ -813,75 +454,6 @@ async def _upload_folder(
             lines.append(f"{n}. `{fr_rel}` — {fr_err}")
     _raise_if_cancelled(cancel_event, current_entry)
     await message.reply_text("\n".join(lines))
-
-
-def _collect_all_subdirs(folder_path: Path) -> list[str]:
-    """Collects all sub-directory relative paths within a directory tree.
-
-    Traverses the tree depth-first alphabetically.  Symbolic links are
-    skipped to prevent loops.
-
-    Args:
-        folder_path: Root directory to walk.
-
-    Returns:
-        A list of relative Posix-style directory paths (no trailing slash),
-        e.g. ``["subdir", "subdir/nested"]``.
-    """
-    results: list[str] = []
-
-    def _walk(current: Path, rel_prefix: str) -> None:
-        try:
-            entries = sorted(current.iterdir(), key=_natural_sort_key)
-        except PermissionError:
-            return
-        for entry in entries:
-            if entry.is_symlink():
-                continue
-            if entry.is_dir():
-                rel = f"{rel_prefix}{entry.name}"
-                results.append(rel)
-                _walk(entry, f"{rel}/")
-
-    _walk(folder_path, "")
-    return results
-
-
-def get_active_upload_ids(chat_id: int) -> list[str]:
-    """Returns a list of active upload IDs for the given chat.
-
-    Args:
-        chat_id: Telegram chat identifier.
-
-    Returns:
-        List of short hex upload ID strings.
-    """
-    state = get_chat_state(chat_id)
-    return [
-        upload_id
-        for upload_id, op in state.generic_tasks.items()
-        if op.kind == "upload" and not op.task.done()
-    ]
-
-
-async def cancel_upload(chat_id: int, upload_id: str) -> bool:
-    """Cancels an active /upload operation by its short ID.
-
-    Args:
-        chat_id: Telegram chat identifier.
-        upload_id: Short hex upload ID shown in the status message.
-
-    Returns:
-        ``True`` if the upload was found and its task cancelled, ``False`` otherwise.
-    """
-    state = get_chat_state(chat_id)
-    op = state.generic_tasks.get(upload_id)
-    if op is None or op.kind != "upload" or op.task.done():
-        return False
-    if op.cancel_event is not None:
-        op.cancel_event.set()
-    op.task.cancel()
-    return True
 
 
 @command(
@@ -1034,46 +606,16 @@ async def _run_upload(
                 state.last_edit = 0.0
             await refresh_status_message(client, chat_id, state)
 
-    # Rate-limited state for the TG-reply download progress callback.
-    _dl_last_bytes: int = 0
-    _dl_last_tick: float = op_start
-
-    async def _tg_dl_progress(current: int, total: int) -> None:
-        """Updates the status panel during a Telegram-reply download.
-
-        Args:
-            current: Bytes downloaded so far.
-            total: Total file size in bytes.
-
-        Returns:
-            None
-        """
-        _raise_if_cancelled(cancel_event, status_entry)
-        nonlocal _dl_last_bytes, _dl_last_tick
-
-        now = time.time()
-
-        tick_delta = now - _dl_last_tick
-        elapsed = now - op_start
-        speed = (
-            (current - _dl_last_bytes) / tick_delta
-            if tick_delta > 0
-            else (current / elapsed if elapsed > 0 else 0.0)
-        )
-        _dl_last_bytes = current
-        _dl_last_tick = now
-
-        pct = current * 100.0 / total if total > 0 else 0.0
-        eta = (total - current) / speed if speed > 0 and total > current else 0.0
-
-        status_entry["status"] = "downloading"
-        status_entry["progress_pct"] = pct
-        status_entry["current_bytes"] = float(current)
-        status_entry["total_bytes"] = float(total)
-        status_entry["speed"] = speed
-        status_entry["eta"] = eta
-        status_entry["elapsed"] = elapsed
+    async def _refresh_forced() -> None:
         await _update_panel(force=True)
+
+    tg_download_progress = _make_transfer_progress_callback(
+        status_entry=status_entry,
+        cancel_event=cancel_event,
+        refresh=_refresh_forced,
+        started_at=op_start,
+        status="downloading",
+    )
 
     try:
         # ── Determine file source ───────────────────────────────────────────
@@ -1087,9 +629,9 @@ async def _run_upload(
             status_entry["filename"] = file_name
             dest_path = str(_DOWNLOADS_DIR / file_name)
 
-            status_entry["status"] = "downloading"
+            reset_transfer_status(status_entry, status="downloading")
             await _update_panel(force=True)
-            downloaded = await reply.download(file_name=dest_path, progress=_tg_dl_progress)
+            downloaded = await reply.download(file_name=dest_path, progress=tg_download_progress)
             _raise_if_cancelled(cancel_event, status_entry)
             file_path = Path(str(downloaded))
             temp_downloaded = True
@@ -1160,18 +702,15 @@ async def _run_upload(
                             break
 
                         if total_url > 0:
-                            pct_url = completed_url * 100.0 / total_url
-                            eta_url = (
-                                (total_url - completed_url) / speed_url if speed_url > 0 else 0.0
-                            )
-                            elapsed_url = time.time() - url_dl_start
                             status_entry["status"] = "downloading"
-                            status_entry["progress_pct"] = pct_url
+                            status_entry["progress_pct"] = completed_url * 100.0 / total_url
                             status_entry["current_bytes"] = float(completed_url)
                             status_entry["total_bytes"] = float(total_url)
                             status_entry["speed"] = float(speed_url)
-                            status_entry["eta"] = eta_url
-                            status_entry["elapsed"] = elapsed_url
+                            status_entry["eta"] = (
+                                (total_url - completed_url) / speed_url if speed_url > 0 else 0.0
+                            )
+                            status_entry["elapsed"] = time.time() - url_dl_start
                             await _update_panel()
 
                         await asyncio.sleep(_URL_POLL_INTERVAL_SECONDS)
@@ -1248,60 +787,21 @@ async def _run_upload(
         # ── Upload to destination ────────────────────────────────────────────
         if dest == "gd":
             # ── Google Drive ──────────────────────────────────────────────────
-            gd_start: float = time.time()
-            gd_last_bytes: int = 0
-            gd_last_tick: float = gd_start
-
-            status_entry["status"] = "uploading"
-            status_entry["progress_pct"] = 0.0
-            status_entry["current_bytes"] = 0.0
-            status_entry["total_bytes"] = 0.0
-            status_entry["speed"] = 0.0
-            status_entry["eta"] = 0.0
-            status_entry["elapsed"] = 0.0
+            gd_start = time.time()
+            reset_transfer_status(status_entry, status="uploading")
             await _update_panel(force=True)
-
-            async def _gd_progress(current: int, total: int) -> None:
-                """Updates the status panel during a Google Drive upload.
-
-                Args:
-                    current: Bytes uploaded so far.
-                    total: Total file size in bytes.
-
-                Returns:
-                    None
-                """
-                _raise_if_cancelled(cancel_event, status_entry)
-                nonlocal gd_last_bytes, gd_last_tick
-
-                now = time.time()
-
-                tick_delta = now - gd_last_tick
-                gd_elapsed = now - gd_start
-                speed = (
-                    (current - gd_last_bytes) / tick_delta
-                    if tick_delta > 0
-                    else (current / gd_elapsed if gd_elapsed > 0 else 0.0)
-                )
-                gd_last_bytes = current
-                gd_last_tick = now
-
-                pct = current * 100.0 / total if total > 0 else 0.0
-                eta = (total - current) / speed if speed > 0 and total > current else 0.0
-
-                status_entry["status"] = "uploading"
-                status_entry["progress_pct"] = pct
-                status_entry["current_bytes"] = float(current)
-                status_entry["total_bytes"] = float(total)
-                status_entry["speed"] = speed
-                status_entry["eta"] = eta
-                status_entry["elapsed"] = gd_elapsed
-                await _update_panel()
+            gd_progress = _make_transfer_progress_callback(
+                status_entry=status_entry,
+                cancel_event=cancel_event,
+                refresh=_update_panel,
+                started_at=gd_start,
+                status="uploading",
+            )
 
             result: DriveFileResult = await upload_to_drive(
                 file_path=file_path,
                 file_name=file_name,
-                progress_callback=_gd_progress,
+                progress_callback=gd_progress,
                 cancel_event=cancel_event,
             )
             _raise_if_cancelled(cancel_event, status_entry)
@@ -1309,7 +809,7 @@ async def _run_upload(
             # Fire a final progress update to ensure the bar renders at 100%.
             _final_size = int(result.get("size") or 0)
             if _final_size > 0:
-                asyncio.create_task(_gd_progress(_final_size, _final_size))
+                asyncio.create_task(gd_progress(_final_size, _final_size))
 
             await _update_panel(force=True)
             _raise_if_cancelled(cancel_event, status_entry)
@@ -1336,83 +836,27 @@ async def _run_upload(
 
         else:
             # ── Telegram ──────────────────────────────────────────────────────
-            tg_up_start: float = time.time()
-            tg_up_last_bytes: int = 0
-            tg_up_last_tick: float = tg_up_start
-
-            status_entry["status"] = "uploading"
-            status_entry["progress_pct"] = 0.0
-            status_entry["current_bytes"] = 0.0
-            status_entry["total_bytes"] = 0.0
-            status_entry["speed"] = 0.0
-            status_entry["eta"] = 0.0
-            status_entry["elapsed"] = 0.0
+            tg_up_start = time.time()
+            reset_transfer_status(status_entry, status="uploading")
             await _update_panel(force=True)
-
-            async def _tg_up_progress(current: int, total: int) -> None:
-                """Updates the status panel during a Telegram upload.
-
-                Args:
-                    current: Bytes uploaded so far.
-                    total: Total file size in bytes.
-
-                Returns:
-                    None
-                """
-                _raise_if_cancelled(cancel_event, status_entry)
-                nonlocal tg_up_last_bytes, tg_up_last_tick
-
-                now = time.time()
-
-                tick_delta = now - tg_up_last_tick
-                tg_elapsed = now - tg_up_start
-                speed = (
-                    (current - tg_up_last_bytes) / tick_delta
-                    if tick_delta > 0
-                    else (current / tg_elapsed if tg_elapsed > 0 else 0.0)
-                )
-                tg_up_last_bytes = current
-                tg_up_last_tick = now
-
-                pct = current * 100.0 / total if total > 0 else 0.0
-                eta = (total - current) / speed if speed > 0 and total > current else 0.0
-
-                status_entry["status"] = "uploading"
-                status_entry["progress_pct"] = pct
-                status_entry["current_bytes"] = float(current)
-                status_entry["total_bytes"] = float(total)
-                status_entry["speed"] = speed
-                status_entry["eta"] = eta
-                status_entry["elapsed"] = tg_elapsed
-                await _update_panel()
+            tg_upload_progress = _make_transfer_progress_callback(
+                status_entry=status_entry,
+                cancel_event=cancel_event,
+                refresh=_update_panel,
+                started_at=tg_up_start,
+                status="uploading",
+            )
 
             safe_name = file_name.replace("/", "_")
             caption = f"📤 **{safe_name}**"
-            media_type = _detect_tg_media_type(file_path) if UPLOAD_MODE == "smart" else "document"
-
-            # Probe for metadata and extract a thumbnail for video sends.
-            try:
-                _probe = await ffprobe_metadata(str(file_path))
-            except Exception:
-                logger.warning("ffprobe failed for '%s'; proceeding without metadata.", safe_name)
-                _probe = {
-                    "duration": None,
-                    "width": None,
-                    "height": None,
-                    "title": None,
-                    "performer": None,
-                }
-            _tg_thumb: str | None = None
-            if media_type == "video":
-                try:
-                    _tg_thumb = await extract_video_thumbnail(str(file_path))
-                except Exception:
-                    logger.warning("Thumbnail extraction failed for '%s'.", safe_name)
-            _dur: int = _probe["duration"] if _probe["duration"] is not None else 0
-            _w: int = _probe["width"] if _probe["width"] is not None else 0
-            _h: int = _probe["height"] if _probe["height"] is not None else 0
-            _perf: str | None = _probe["performer"]
-            _trk: str | None = _probe["title"]
+            media_type: MediaType = (
+                _detect_tg_media_type(file_path) if UPLOAD_MODE == "smart" else "document"
+            )
+            metadata = await _probe_telegram_upload_metadata(
+                file_path,
+                display_name=safe_name,
+                media_type=media_type,
+            )
 
             _tg_up_sent: Message | None = None
             _fw_up_attempts: int = 0
@@ -1420,101 +864,17 @@ async def _run_upload(
                 while True:
                     try:
                         _raise_if_cancelled(cancel_event, status_entry)
-                        match media_type:
-                            case "video":
-                                try:
-                                    _tg_up_sent = await client.send_video(
-                                        chat_id=chat_id,
-                                        video=str(file_path),
-                                        file_name=safe_name,
-                                        caption=caption,
-                                        duration=_dur,
-                                        width=_w,
-                                        height=_h,
-                                        supports_streaming=True,
-                                        thumb=_tg_thumb,  # pyright: ignore[reportArgumentType]
-                                        reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
-                                        progress=_tg_up_progress,
-                                    )
-                                except FloodWait:
-                                    raise
-                                except Exception:
-                                    _tg_up_sent = await client.send_video(
-                                        chat_id=chat_id,
-                                        video=str(file_path),
-                                        file_name=safe_name,
-                                        caption=caption,
-                                        duration=_dur,
-                                        width=_w,
-                                        height=_h,
-                                        supports_streaming=True,
-                                        thumb=_tg_thumb,  # pyright: ignore[reportArgumentType]
-                                        progress=_tg_up_progress,
-                                    )
-                            case "audio":
-                                try:
-                                    _tg_up_sent = await client.send_audio(
-                                        chat_id=chat_id,
-                                        audio=str(file_path),
-                                        file_name=safe_name,
-                                        caption=caption,
-                                        duration=_dur,
-                                        performer=_perf,  # pyright: ignore[reportArgumentType]
-                                        title=_trk,  # pyright: ignore[reportArgumentType]
-                                        reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
-                                        progress=_tg_up_progress,
-                                    )
-                                except FloodWait:
-                                    raise
-                                except Exception:
-                                    _tg_up_sent = await client.send_audio(
-                                        chat_id=chat_id,
-                                        audio=str(file_path),
-                                        file_name=safe_name,
-                                        caption=caption,
-                                        duration=_dur,
-                                        performer=_perf,  # pyright: ignore[reportArgumentType]
-                                        title=_trk,  # pyright: ignore[reportArgumentType]
-                                        progress=_tg_up_progress,
-                                    )
-                            case "photo":
-                                try:
-                                    _tg_up_sent = await client.send_photo(
-                                        chat_id=chat_id,
-                                        photo=str(file_path),
-                                        caption=caption,
-                                        reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
-                                        progress=_tg_up_progress,
-                                    )
-                                except FloodWait:
-                                    raise
-                                except Exception:
-                                    _tg_up_sent = await client.send_photo(
-                                        chat_id=chat_id,
-                                        photo=str(file_path),
-                                        caption=caption,
-                                        progress=_tg_up_progress,
-                                    )
-                            case _:
-                                try:
-                                    _tg_up_sent = await client.send_document(
-                                        chat_id=chat_id,
-                                        document=str(file_path),
-                                        file_name=safe_name,
-                                        caption=caption,
-                                        reply_to_message_id=message.id,  # pyright: ignore[reportArgumentType]
-                                        progress=_tg_up_progress,
-                                    )
-                                except FloodWait:
-                                    raise
-                                except Exception:
-                                    _tg_up_sent = await client.send_document(
-                                        chat_id=chat_id,
-                                        document=str(file_path),
-                                        file_name=safe_name,
-                                        caption=caption,
-                                        progress=_tg_up_progress,
-                                    )
+                        _tg_up_sent = await _send_telegram_media(
+                            client,
+                            chat_id=chat_id,
+                            file_path=file_path,
+                            file_name=safe_name,
+                            caption=caption,
+                            media_type=media_type,
+                            progress=tg_upload_progress,
+                            metadata=metadata,
+                            reply_to_message_id=message.id,
+                        )
                         break
                     except FloodWait as fw:
                         _fw_up_attempts += 1
@@ -1533,8 +893,9 @@ async def _run_upload(
                         status_entry["error_msg"] = ""
                         await _update_panel(force=True)
             finally:
-                if _tg_thumb is not None:
-                    await cleanup_file(Path(_tg_thumb), logger)
+                thumbnail_path = metadata["thumbnail_path"]
+                if thumbnail_path is not None:
+                    await cleanup_file(Path(thumbnail_path), logger)
 
             _raise_if_cancelled(cancel_event, status_entry)
             elapsed_total = time.time() - tg_up_start
