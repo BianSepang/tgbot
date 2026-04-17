@@ -9,6 +9,45 @@ from typing import TypedDict, cast
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_STATUS_MESSAGE_EDIT_INTERVAL_SECONDS: float = 10.0
+
+
+def _get_positive_float(
+    raw_value: object,
+    *,
+    default: float,
+    setting_name: str,
+) -> float:
+    """Returns a positive float from config data or a safe default.
+
+    Args:
+        raw_value: Raw decoded TOML value for the setting.
+        default: Fallback used when the config value is missing or invalid.
+        setting_name: Human-readable config key name for warning messages.
+
+    Returns:
+        A positive floating-point value.
+    """
+    if raw_value is None:
+        return default
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+        logger.warning(
+            "%s must be a positive number. Falling back to %.1f.",
+            setting_name,
+            default,
+        )
+        return default
+
+    value = float(raw_value)
+    if value <= 0:
+        logger.warning(
+            "%s must be greater than 0. Falling back to %.1f.",
+            setting_name,
+            default,
+        )
+        return default
+    return value
+
 
 def _resolve_config_path(raw_path: str) -> Path:
     """Resolves a config-defined filesystem path against the bot cwd."""
@@ -34,6 +73,7 @@ class BotConfig(TypedDict, total=False):
     admins: list[int]
     upload_mode: str
     download_dir: str
+    status_message_edit_interval: int | float
     DOWNLOAD_DIR: str
 
 
@@ -73,6 +113,11 @@ UPLOAD_MODE: str = BOT_CONFIG_TYPED.get("upload_mode", "document")
 _raw_download_dir = BOT_CONFIG_TYPED.get("download_dir") or BOT_CONFIG_TYPED.get("DOWNLOAD_DIR")
 DOWNLOAD_DIR_PATH: Path = _resolve_config_path(_raw_download_dir or "downloads")
 DOWNLOAD_DIR: str = str(DOWNLOAD_DIR_PATH)
+STATUS_MESSAGE_EDIT_INTERVAL_SECONDS: float = _get_positive_float(
+    BOT_CONFIG_TYPED.get("status_message_edit_interval"),
+    default=_DEFAULT_STATUS_MESSAGE_EDIT_INTERVAL_SECONDS,
+    setting_name="bot.status_message_edit_interval",
+)
 
 if not all([API_ID, API_HASH, BOT_TOKEN]):
     logger.error("API_ID, API_HASH, or BOT_TOKEN is missing in config.toml.")

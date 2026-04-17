@@ -103,11 +103,11 @@ def format_duration(
         style and ``"Unknown"`` for verbose style when the input is invalid.
     """
     if not isinstance(seconds, (int, float)) or seconds < 0:
-        return "--:--" if style == "compact" else "Unknown"
+        return "\u2212\u2212:\u2212\u2212" if style == "compact" else "Unknown"
 
     if style == "compact":
         if seconds == 0 or not math.isfinite(seconds):
-            return "--:--"
+            return "\u2212\u2212:\u2212\u2212"
         total = int(seconds)
         hrs, remainder = divmod(total, 3600)
         mins, secs = divmod(remainder, 60)
@@ -131,35 +131,39 @@ def format_duration(
     return " ".join(parts)
 
 
-def build_panel_text(entries: list[StatusEntry], header: str) -> str:
+# Placeholder for unknown/unavailable time values.
+# Uses Unicode minus signs (U+2212) instead of ASCII hyphens (U+002D) to
+# avoid Pyrogram's Markdown treating "--text--" as underline formatting.
+_TIME_UNKNOWN: str = "\u2212\u2212:\u2212\u2212"
+
+
+def build_panel_text(entries: list[StatusEntry]) -> str:
     """Renders a consolidated multi-entry status panel as Telegram Markdown.
 
-    Each entry block shows an index number, a truncated filename, a short ID,
+    Each entry block shows the filename as a blockquote name line, a short ID,
     a status icon with label, and — where applicable — a progress bar,
-    transferred size, speed, ETA, and elapsed time.
+    transferred size, speed, BitTorrent peer counts, elapsed time, and ETA.
 
     Args:
         entries: List of status entries to render.  May be empty.
-        header: Panel title displayed as the first line, e.g.
-            ``"📋 **Downloads**"``.
 
     Returns:
         Markdown text suitable for editing into a Telegram status message.
     """
     if not entries:
-        return f"{header} — nothing to show."
+        return "Nothing to show."
 
-    blocks: list[str] = [header]
-    for idx, entry in enumerate(entries, start=1):
+    blocks: list[str] = []
+    for entry in entries:
         status = entry["status"]
-        raw_name = entry["filename"] or "unknown"
-        display_name = (raw_name[:40] + "…") if len(raw_name) > 40 else raw_name
+        display_name = entry["filename"] or "unknown"
         short_id = entry["id"]
         elapsed = entry["elapsed"]
+        name_line = f"> **Name :** `{display_name}`"
 
         match status:
             case "pending":
-                blocks.append(f"{idx}. `{display_name}`\n   **ID:** `{short_id}` | ⏳ Queued")
+                blocks.append(f"{name_line}\n**ID :** `{short_id}` | ⏳ Queued")
 
             case "downloading" | "uploading":
                 icon = "⬇️" if status == "downloading" else "⬆️"
@@ -170,54 +174,55 @@ def build_panel_text(entries: list[StatusEntry], header: str) -> str:
                 current = entry["current_bytes"]
                 speed = entry["speed"]
                 eta = entry["eta"]
-
-                if total > 0:
-                    size_line = f"   **Size:** {format_size(current)} / {format_size(total)}"
-                else:
-                    size_line = f"   **Transferred:** {format_size(current)}"
-                if speed > 0:
-                    size_line += f" | **Speed:** {format_size(speed)}/s"
-
-                eta_text = format_duration(eta, style="compact") if eta > 0 else "--:--"
-                elapsed_text = format_duration(elapsed, style="compact") if elapsed > 0 else "--:--"
                 bt_s = entry["bt_seeders"]
                 bt_l = entry["bt_leechers"]
-                peers_line = f"\n   **Peers:** S:{bt_s} L:{bt_l}" if bt_s > 0 or bt_l > 0 else ""
-                blocks.append(
-                    f"{idx}. `{display_name}`\n"
-                    f"   **ID:** `{short_id}` | {icon} {label}\n"
-                    f"   {bar} **{pct:.1f}%**\n"
-                    f"{size_line}\n"
-                    f"   **ETA:** {eta_text} | **Elapsed:** {elapsed_text}"
-                    f"{peers_line}"
+
+                total_str = format_size(total) if total > 0 else "Unknown"
+                eta_text = format_duration(eta, style="compact") if eta > 0 else _TIME_UNKNOWN
+                elapsed_text = (
+                    format_duration(elapsed, style="compact") if elapsed > 0 else _TIME_UNKNOWN
                 )
 
+                lines: list[str] = [
+                    name_line,
+                    f"**ID :** `{short_id}` | {icon} {label}",
+                    f"{bar} **{pct:.1f}%**",
+                    f"**Size :** {format_size(current)} / {total_str}",
+                ]
+                if speed > 0:
+                    lines.append(f"**Speed :** {format_size(speed)}/s")
+                if bt_s > 0 or bt_l > 0:
+                    lines.append(f"**S :** {bt_s} | **L :** {bt_l}")
+                lines.append(f"**Elapsed :** {elapsed_text} | **ETA :** {eta_text}")
+                blocks.append("\n".join(lines))
+
             case "processing":
-                elapsed_text = format_duration(elapsed, style="compact") if elapsed > 0 else "--:--"
+                pct = entry["progress_pct"]
+                bar = build_progress_bar(pct)
+                elapsed_text = (
+                    format_duration(elapsed, style="compact") if elapsed > 0 else _TIME_UNKNOWN
+                )
                 blocks.append(
-                    f"{idx}. `{display_name}`\n"
-                    f"   **ID:** `{short_id}` | ⚙️ Processing… | **Elapsed:** {elapsed_text}"
+                    f"{name_line}\n"
+                    f"**ID :** `{short_id}` | ⚙️ Processing\n"
+                    f"{bar} **{pct:.1f}%**\n"
+                    f"**Elapsed :** {elapsed_text} | **ETA :** {_TIME_UNKNOWN}"
                 )
 
             case "complete":
                 total = entry["total_bytes"]
-                elapsed_text = format_duration(elapsed, style="compact") if elapsed > 0 else "--:--"
-                size_text = f" | **Size:** {format_size(total)}" if total > 0 else ""
-                blocks.append(
-                    f"{idx}. `{display_name}`\n"
-                    f"   **ID:** `{short_id}` | ✅ Complete"
-                    f"{size_text} | **Elapsed:** {elapsed_text}"
-                )
+                size_text = f" | **Size :** {format_size(total)}" if total > 0 else ""
+                blocks.append(f"{name_line}\n**ID :** `{short_id}` | ✅ Complete{size_text}")
 
             case "error":
                 err = entry["error_msg"] or "unknown error"
-                blocks.append(f"{idx}. `{display_name}`\n   **ID:** `{short_id}` | ❌ {err}")
+                blocks.append(f"{name_line}\n**ID :** `{short_id}` | ❌ {err}")
 
             case "cancelled":
-                blocks.append(f"{idx}. `{display_name}`\n   **ID:** `{short_id}` | 🚫 Cancelled")
+                blocks.append(f"{name_line}\n**ID :** `{short_id}` | 🚫 Cancelled")
 
             case _:
-                blocks.append(f"{idx}. `{display_name}`\n   **ID:** `{short_id}` | {status}")
+                blocks.append(f"{name_line}\n**ID :** `{short_id}` | {status}")
 
     return "\n\n".join(blocks)
 

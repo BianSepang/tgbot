@@ -5,6 +5,7 @@ import base64
 import logging
 import os
 import shutil
+import time
 import urllib.parse
 import uuid
 from collections.abc import Sequence
@@ -12,12 +13,16 @@ from dataclasses import dataclass, field
 from typing import Literal, TypedDict, cast
 
 import aiohttp
+from pyrogram import Client
 
-from core.config import DOWNLOAD_DIR
+from core.config import DOWNLOAD_DIR, STATUS_MESSAGE_EDIT_INTERVAL_SECONDS
 from core.message import SafeMessage
+from utils.download_upload import StatusEntry, build_panel_text
 from utils.fileio import file_exists, read_bytes
 
 logger = logging.getLogger(__name__)
+
+type GenericOperationKind = Literal["upload", "ytdl"]
 
 # ---------------------------------------------------------------------------
 # Module-level daemon state
@@ -731,9 +736,25 @@ class ChatDownloadState:
     tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_edit: float = 0.0
+    # Generic task entries (uploads, ytdl) shown alongside aria2c downloads.
+    generic_entries: dict[str, StatusEntry] = field(default_factory=dict)
+    generic_tasks: dict[str, "GenericTaskEntry"] = field(default_factory=dict)
+
+
+@dataclass
+class GenericTaskEntry:
+    """Tracks a cancellable non-aria2 operation rendered in the shared panel."""
+
+    task: asyncio.Task[None]
+    user_id: int
+    kind: GenericOperationKind
+    cancel_event: asyncio.Event | None = None
 
 
 _chat_states: dict[int, ChatDownloadState] = {}
+
+_STATUS_EDIT_INTERVAL: float = STATUS_MESSAGE_EDIT_INTERVAL_SECONDS
+"""Minimum seconds between consecutive Telegram status-panel edits."""
 
 
 def get_chat_state(chat_id: int) -> ChatDownloadState:
@@ -748,3 +769,82 @@ def get_chat_state(chat_id: int) -> ChatDownloadState:
     if chat_id not in _chat_states:
         _chat_states[chat_id] = ChatDownloadState()
     return _chat_states[chat_id]
+
+
+def _entry_to_status(entry: DownloadEntry) -> StatusEntry:
+    """Converts a ``DownloadEntry`` to a generic ``StatusEntry`` for panel rendering.
+
+    Args:
+        entry: aria2c download entry containing current progress data.
+
+    Returns:
+        A ``StatusEntry`` populated from the download entry fields.
+    """
+    started = entry["started_at"]
+    elapsed = time.time() - started if started > 0 else 0.0
+    total = entry["total_bytes"]
+    downloaded = entry["downloaded_bytes"]
+    speed = entry["speed"]
+    eta = (total - downloaded) / speed if speed > 0 and total > downloaded else 0.0
+    return StatusEntry(
+        id=entry["gid"][:8],
+        filename=entry["filename"],
+        status=entry["status"],
+        progress_pct=entry["progress_pct"],
+        current_bytes=downloaded,
+        total_bytes=total,
+        speed=speed,
+        eta=eta,
+        elapsed=elapsed,
+        error_msg=entry["error_msg"],
+        bt_seeders=entry["bt_seeders"],
+        bt_leechers=entry["bt_leechers"],
+    )
+
+
+async def refresh_status_message(
+    client: Client,
+    chat_id: int,
+    state: ChatDownloadState,
+    reply_to_message_id: int | None = None,
+) -> None:
+    """Rebuilds and edits the single consolidated status panel for a chat.
+
+    Renders both aria2c download entries and generic task entries (uploads,
+    ytdl) into one ``build_panel_text`` call.  Rate-limited to one Telegram
+    edit per ``_STATUS_EDIT_INTERVAL`` seconds.  Creates a new message when
+    the previous one is missing.
+
+    Must be called while ``state.lock`` is held by the caller.
+
+    Args:
+        client: Active bot client.
+        chat_id: Target chat identifier.
+        state: Per-chat download/task state.
+        reply_to_message_id: When set, the new status message is sent as a
+            reply to this message ID.  Only used when creating a fresh
+            status message (``state.status_message is None``).
+
+    Returns:
+        None
+    """
+    now = time.time()
+    if now - state.last_edit < _STATUS_EDIT_INTERVAL:
+        return
+
+    entries: list[StatusEntry] = [_entry_to_status(e) for e in state.entries.values()] + list(
+        state.generic_entries.values()
+    )
+    text = build_panel_text(entries)
+
+    if state.status_message is not None:
+        await state.status_message.edit_text(text)
+    else:
+        state.status_message = SafeMessage(
+            await client.send_message(
+                chat_id,
+                text,
+                reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
+            )
+        )
+    state.last_edit = now

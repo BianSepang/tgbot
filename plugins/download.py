@@ -22,96 +22,17 @@ from utils.aria2_client import (
     get_chat_state,
     health_check,
     is_available,
+    refresh_status_message,
     remove_download,
     tell_status,
 )
-from utils.download_upload import (
-    StatusEntry,
-    build_panel_text,
-    cleanup_file,
-)
+from utils.download_upload import cleanup_file
 from utils.fileio import file_exists
 from utils.ytdl_utils import validate_url
 
 logger = logging.getLogger(__name__)
 
 STATUS_POLL_INTERVAL_SECONDS: float = 3.0
-STATUS_EDIT_INTERVAL_SECONDS: float = 5.0
-_PANEL_HEADER: str = "📋 **Downloads**"
-
-
-def _entry_to_status(entry: DownloadEntry) -> StatusEntry:
-    """Converts a ``DownloadEntry`` to a generic ``StatusEntry`` for panel rendering.
-
-    Args:
-        entry: aria2c download entry containing current progress data.
-
-    Returns:
-        A ``StatusEntry`` populated from the download entry fields.
-    """
-    started = entry["started_at"]
-    elapsed = time.time() - started if started > 0 else 0.0
-    total = entry["total_bytes"]
-    downloaded = entry["downloaded_bytes"]
-    speed = entry["speed"]
-    eta = (total - downloaded) / speed if speed > 0 and total > downloaded else 0.0
-    return StatusEntry(
-        id=entry["gid"][:8],
-        filename=entry["filename"],
-        status=entry["status"],
-        progress_pct=entry["progress_pct"],
-        current_bytes=downloaded,
-        total_bytes=total,
-        speed=speed,
-        eta=eta,
-        elapsed=elapsed,
-        error_msg=entry["error_msg"],
-        bt_seeders=entry["bt_seeders"],
-        bt_leechers=entry["bt_leechers"],
-    )
-
-
-async def _refresh_status_message(
-    client: Client,
-    chat_id: int,
-    state: ChatDownloadState,
-    reply_to_message_id: int | None = None,
-) -> None:
-    """Rebuilds and edits the consolidated status message for a chat.
-
-    Rate-limits edits to one every ``STATUS_EDIT_INTERVAL_SECONDS``.
-    Creates a new status message when the previous one is missing.
-
-    Must be called while ``state.lock`` is held by the caller.
-
-    Args:
-        client: Active bot client.
-        chat_id: Target chat identifier.
-        state: Per-chat download state.
-        reply_to_message_id: When set, the new status message is sent as a
-            reply to this message ID.  Only used when creating a fresh
-            status message (``state.status_message is None``).
-
-    Returns:
-        None
-    """
-    now = time.time()
-    if now - state.last_edit < STATUS_EDIT_INTERVAL_SECONDS:
-        return
-
-    entries = [_entry_to_status(e) for e in state.entries.values()]
-    text = build_panel_text(entries, _PANEL_HEADER)
-    if state.status_message is not None:
-        await state.status_message.edit_text(text)
-    else:
-        state.status_message = SafeMessage(
-            await client.send_message(
-                chat_id,
-                text,
-                reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
-            )
-        )
-    state.last_edit = now
 
 
 async def _monitor_download(
@@ -167,11 +88,14 @@ async def _monitor_download(
                 if display_name:
                     entry["filename"] = display_name
 
-                # Populate BT peer counts (0 for non-BT downloads).
+                # Populate BT peer counts only for BT downloads.
+                # aria2 reports `connections` for all download types (HTTP included),
+                # but `numSeeders` is BT-only — use it as the gate so HTTP downloads
+                # never produce a non-zero leecher count from plain connections.
                 num_seeders_raw = status.get("numSeeders", "")
-                connections_raw = status.get("connections", "")
-                if num_seeders_raw or connections_raw:
-                    s = int(num_seeders_raw) if num_seeders_raw else 0
+                if num_seeders_raw:
+                    connections_raw = status.get("connections", "")
+                    s = int(num_seeders_raw)
                     c = int(connections_raw) if connections_raw else 0
                     entry["bt_seeders"] = s
                     entry["bt_leechers"] = max(0, c - s)
@@ -206,7 +130,7 @@ async def _monitor_download(
                     case "removed":
                         entry["status"] = "cancelled"
 
-                await _refresh_status_message(client, chat_id, state)
+                await refresh_status_message(client, chat_id, state)
 
             # Terminal states — break out of the poll loop.
             # Exception: when aria2 reports "complete" for a magnet metadata-fetch
@@ -244,7 +168,7 @@ async def _monitor_download(
                         if task_handle is not None:
                             state.tasks[new_gid] = task_handle
                         state.last_edit = 0.0
-                        await _refresh_status_message(client, chat_id, state)
+                        await refresh_status_message(client, chat_id, state)
                     gid = new_gid
                     await asyncio.sleep(STATUS_POLL_INTERVAL_SECONDS)
                     continue
@@ -270,7 +194,7 @@ async def _monitor_download(
 
                 async with state.lock:
                     state.last_edit = 0.0  # Force immediate final render.
-                    await _refresh_status_message(client, chat_id, state)
+                    await refresh_status_message(client, chat_id, state)
                     _cmd_entry = state.entries.get(gid)
                     if _cmd_entry is not None:
                         _cmd_msg_id = _cmd_entry["command_message_id"]
@@ -299,13 +223,13 @@ async def _monitor_download(
                         state.entries[gid]["status"] = "error"
                         state.entries[gid]["error_msg"] = "File not found after download"
                     state.last_edit = 0.0
-                    await _refresh_status_message(client, chat_id, state)
+                    await refresh_status_message(client, chat_id, state)
 
     except asyncio.CancelledError:
         async with state.lock:
             if gid in state.entries:
                 state.entries[gid]["status"] = "cancelled"
-            await _refresh_status_message(client, chat_id, state)
+            await refresh_status_message(client, chat_id, state)
         if not _download_succeeded:
             try:
                 await remove_download(gid)
@@ -318,7 +242,7 @@ async def _monitor_download(
             if gid in state.entries:
                 state.entries[gid]["status"] = "error"
                 state.entries[gid]["error_msg"] = str(exc)[:100]
-            await _refresh_status_message(client, chat_id, state)
+            await refresh_status_message(client, chat_id, state)
 
     finally:
         # Preserve successfully downloaded files so the user can /upload them.
@@ -338,11 +262,11 @@ async def _monitor_download(
         async with state.lock:
             state.entries.pop(gid, None)
             state.tasks.pop(gid, None)
-            if state.entries:
+            if state.entries or state.generic_entries:
                 # Force an immediate edit so the list reflects the removal.
                 state.last_edit = 0.0
                 try:
-                    await _refresh_status_message(client, chat_id, state)
+                    await refresh_status_message(client, chat_id, state)
                 except ConnectionError:
                     pass
             elif state.status_message is not None:
@@ -350,7 +274,7 @@ async def _monitor_download(
                 state.status_message = None
                 try:
                     await final_msg.edit_text(
-                        f"{_PANEL_HEADER} — all downloads finished.",
+                        "✅ All downloads finished.",
                     )
                 except ConnectionError:
                     final_msg = None  # Skip the deferred delete below.
@@ -467,7 +391,7 @@ async def download_command(client: Client, message: SafeMessage) -> None:
             state.status_message = None
         # Force immediate send for the new addition.
         state.last_edit = 0.0
-        await _refresh_status_message(
+        await refresh_status_message(
             client,
             chat_id,
             state,
@@ -506,16 +430,16 @@ async def _reap_task(task: asyncio.Task[None]) -> None:
 @command(
     "cancel",
     category="Media",
-    description="Cancel an active download or upload. Use /cancel <id> or /cancel all",
+    description="Cancel an active download, upload, or ytdl job. Use /cancel <id> or /cancel all",
     plugin="download",
     usage="<id|all>",
 )
 async def cancel_command(client: Client, message: SafeMessage) -> None:
-    """Cancels one or all active aria2c downloads or /upload operations.
+    """Cancels one or all active aria2c downloads or generic media jobs.
 
-    Accepts a full or partial GID / upload ID (prefix match) or the keyword
-    ``all`` to cancel every download the user owns.  Admins may cancel any
-    download.
+    Accepts a full or partial GID / short operation ID (prefix match) or the
+    keyword ``all`` to cancel every active operation the user owns. Admins may
+    cancel any operation in the chat.
 
     Args:
         client: Active bot client.
@@ -524,16 +448,10 @@ async def cancel_command(client: Client, message: SafeMessage) -> None:
     Returns:
         None
     """
-    if not is_available():
-        await message.reply_text(
-            "❌ **aria2c is not installed.** The `/cancel` command is unavailable."
-        )
-        return
-
     if len(message.command) < 2:
         await message.reply_text(
             "**Usage:** `/cancel <id>` or `/cancel all`\n\n"
-            "The ID is shown in the download or upload status message.",
+            "The ID is shown in the download, upload, or ytdl status message.",
         )
         return
 
@@ -548,36 +466,63 @@ async def cancel_command(client: Client, message: SafeMessage) -> None:
         await _cancel_all(client, message, chat_id, state, user_id, is_admin)
         return
 
-    # --- /cancel <gid> (prefix match against aria2 downloads) ---
     full_gid_dl: str = ""
     entry_status: str = ""
+    generic_match_id: str = ""
+    generic_match_kind: str = ""
+    generic_task: asyncio.Task[None] | None = None
+    generic_cancel_event: asyncio.Event | None = None
     async with state.lock:
-        matches = [
+        download_matches = [
             (full_gid, entry)
             for full_gid, entry in state.entries.items()
             if full_gid.startswith(arg)
         ]
+        generic_matches = [
+            (operation_id, operation)
+            for operation_id, operation in state.generic_tasks.items()
+            if not operation.task.done() and operation_id.startswith(arg)
+        ]
 
-        if len(matches) > 1:
-            lines = "\n".join(f"• `{g[:8]}` — {e['filename']}" for g, e in matches)
+        total_matches = len(download_matches) + len(generic_matches)
+        if total_matches > 1:
+            lines = [
+                *[
+                    f"• `{gid[:8]}` — download — {entry['filename']}"
+                    for gid, entry in download_matches
+                ],
+                *[
+                    f"• `{operation_id}` — {operation.kind}"
+                    for operation_id, operation in generic_matches
+                ],
+            ]
+            match_text = "\n".join(lines)
             await message.reply_text(
-                f"⚠️ GID `{arg}` matches **{len(matches)}** downloads."
-                f" Please be more specific:\n\n{lines}"
+                f"⚠️ ID `{arg}` matches **{total_matches}** active operations."
+                f" Please be more specific:\n\n{match_text}"
             )
             return
 
-        if matches:
-            full_gid_dl, entry = matches[0]
+        if download_matches:
+            full_gid_dl, entry = download_matches[0]
             if entry["user_id"] != user_id and not is_admin:
                 await message.reply_text("❌ You can only cancel your own downloads.")
                 return
             entry_status = entry["status"]
+        elif generic_matches:
+            generic_match_id, generic_entry = generic_matches[0]
+            if generic_entry.user_id != user_id and not is_admin:
+                await message.reply_text("❌ You can only cancel your own operations.")
+                return
+            generic_match_kind = generic_entry.kind
+            generic_task = generic_entry.task
+            generic_cancel_event = generic_entry.cancel_event
 
-    if matches:
+    if download_matches:
         # Only call remove_download while aria2c is still processing the GID.
         # Once the download is complete, the GID is finalised and RPC removal
         # would return an error.
-        if entry_status != "complete":
+        if entry_status != "complete" and is_available():
             try:
                 await remove_download(full_gid_dl)
             except Exception as exc:
@@ -598,33 +543,26 @@ async def cancel_command(client: Client, message: SafeMessage) -> None:
                 if full_gid_dl in state.entries:
                     state.entries[full_gid_dl]["status"] = "cancelled"
                 state.last_edit = 0.0
-                await _refresh_status_message(client, chat_id, state)
+                await refresh_status_message(client, chat_id, state)
         return
 
-    # --- /cancel <upload_id> (prefix match against active /upload operations) ---
-    from plugins.upload import cancel_upload, get_active_upload_ids
-
-    upload_ids = get_active_upload_ids(chat_id)
-    upload_matches = [uid for uid in upload_ids if uid.startswith(arg)]
-
-    if not upload_matches:
-        await message.reply_text(f"❌ No active download or upload with ID `{arg}` in this chat.")
-        return
-
-    if len(upload_matches) > 1:
-        ul_lines = "\n".join(f"• `{uid}`" for uid in upload_matches)
+    if generic_task is None:
         await message.reply_text(
-            f"⚠️ ID `{arg}` matches **{len(upload_matches)}** uploads."
-            f" Be more specific:\n\n{ul_lines}"
+            f"❌ No active download, upload, or ytdl job with ID `{arg}` in this chat."
         )
         return
 
-    upload_id = upload_matches[0]
-    cancelled = await cancel_upload(chat_id, upload_id)
-    if cancelled:
-        await message.reply_text(f"🚫 Upload `{upload_id}` cancelled.")
-    else:
-        await message.reply_text(f"❌ Upload `{upload_id}` is no longer active.")
+    if generic_cancel_event is not None:
+        generic_cancel_event.set()
+    if not generic_task.done():
+        generic_task.cancel()
+        asyncio.create_task(_reap_task(generic_task))
+        kind_label = "Upload" if generic_match_kind == "upload" else "YTDL"
+        await message.reply_text(f"🚫 {kind_label} `{generic_match_id}` cancelled.")
+        return
+
+    kind_label = "Upload" if generic_match_kind == "upload" else "YTDL"
+    await message.reply_text(f"❌ {kind_label} `{generic_match_id}` is no longer active.")
 
 
 async def _cancel_all(
@@ -635,7 +573,7 @@ async def _cancel_all(
     user_id: int,
     is_admin: bool,
 ) -> None:
-    """Cancels all downloads in a chat owned by the user (or all if admin).
+    """Cancels all active operations in a chat owned by the user (or all if admin).
 
     Args:
         client: Active bot client.
@@ -649,34 +587,47 @@ async def _cancel_all(
         None
     """
     async with state.lock:
-        targets = [
+        download_targets = [
             gid for gid, entry in state.entries.items() if is_admin or entry["user_id"] == user_id
         ]
+        generic_targets = [
+            (operation_id, operation)
+            for operation_id, operation in state.generic_tasks.items()
+            if not operation.task.done() and (is_admin or operation.user_id == user_id)
+        ]
 
-    if not targets:
-        await message.reply_text("ℹ️ No active downloads to cancel.")
+    if not download_targets and not generic_targets:
+        await message.reply_text("ℹ️ No active operations to cancel.")
         return
-
-    # Cancel all GIDs via aria2c RPC concurrently.
-    rpc_results = await asyncio.gather(
-        *[remove_download(gid) for gid in targets],
-        return_exceptions=True,
-    )
 
     cancelled_gids: list[str] = []
-    for gid, result in zip(targets, rpc_results, strict=False):
-        if isinstance(result, BaseException):
-            logger.warning("Failed to cancel GID %s via RPC: %s", gid, result)
-        else:
-            cancelled_gids.append(gid)
+    if download_targets and is_available():
+        rpc_results = await asyncio.gather(
+            *[remove_download(gid) for gid in download_targets],
+            return_exceptions=True,
+        )
+        for gid, result in zip(download_targets, rpc_results, strict=False):
+            if isinstance(result, BaseException):
+                logger.warning("Failed to cancel GID %s via RPC: %s", gid, result)
+            else:
+                cancelled_gids.append(gid)
+    else:
+        cancelled_gids = list(download_targets)
 
-    if not cancelled_gids:
-        errors = ", ".join(str(r) for r in rpc_results if isinstance(r, BaseException))
-        await message.reply_text(f"❌ **Failed to cancel all downloads:**\n`{errors}`")
+    cancelled_generic = 0
+    for _, operation in generic_targets:
+        if operation.cancel_event is not None:
+            operation.cancel_event.set()
+        operation.task.cancel()
+        asyncio.create_task(_reap_task(operation.task))
+        cancelled_generic += 1
+
+    total_cancelled = len(cancelled_gids) + cancelled_generic
+    if total_cancelled == 0:
+        await message.reply_text("❌ No active operations could be cancelled.")
         return
 
-    # Reply immediately with the count of successfully cancelled downloads.
-    await message.reply_text(f"🚫 Cancelled {len(cancelled_gids)} download(s).")
+    await message.reply_text(f"🚫 Cancelled {total_cancelled} operation(s).")
 
     # Fire-and-forget task teardown for GIDs with a live monitor task.
     live_tasks: list[asyncio.Task[None]] = []
@@ -699,4 +650,4 @@ async def _cancel_all(
                 if gid in state.entries:
                     state.entries[gid]["status"] = "cancelled"
             state.last_edit = 0.0
-            await _refresh_status_message(client, chat_id, state)
+            await refresh_status_message(client, chat_id, state)

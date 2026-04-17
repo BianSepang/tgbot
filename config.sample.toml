@@ -30,6 +30,10 @@ upload_mode = "document"
 # The bot also accepts the legacy/alias key `DOWNLOAD_DIR`.
 download_dir = "downloads"
 
+# [OPTIONAL] Minimum seconds between edits of the shared status message.
+# Must be greater than 0. Defaults to 3.0 when omitted or invalid.
+status_message_edit_interval = 3.0
+
 
 [ytdl]
 # [OPTIONAL] Path to a Netscape-format cookies.txt file forwarded to

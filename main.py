@@ -72,9 +72,7 @@ async def _startup(app: Client) -> None:
     try:
         await asyncio.to_thread(ensure_runtime_dirs)
     except OSError as exc:
-        raise RuntimeError(
-            f"Failed to prepare download directory '{DOWNLOAD_DIR}': {exc}"
-        ) from exc
+        raise RuntimeError(f"Failed to prepare download directory '{DOWNLOAD_DIR}': {exc}") from exc
 
     try:
         await init_db()

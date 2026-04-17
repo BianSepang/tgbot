@@ -5,7 +5,7 @@ import logging
 import time
 import urllib.parse
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from typing import Literal, cast
 
 from pyrogram import Client
@@ -20,9 +20,9 @@ from core.config import DOWNLOAD_DIR_PATH
 from core.handler import command, on_callback_query
 from core.message import SafeCallbackQuery, SafeMessage
 from utils import aria2_client as _aria2
+from utils.aria2_client import GenericTaskEntry, get_chat_state, refresh_status_message
 from utils.download_upload import (
     StatusEntry,
-    build_panel_text,
     cleanup_file,
     format_duration,
 )
@@ -47,6 +47,30 @@ from utils.ytdl_utils import (
 logger = logging.getLogger(__name__)
 
 STATUS_UPDATE_INTERVAL_SECONDS: float = 5.0
+
+
+def _raise_if_ytdl_cancelled(
+    cancel_event: asyncio.Event,
+    status_entry: StatusEntry | None = None,
+) -> None:
+    """Raises ``CancelledError`` once an active ytdl operation has been cancelled.
+
+    Args:
+        cancel_event: Event set by the cancel command.
+        status_entry: Optional status entry to mark as cancelled before aborting.
+
+    Returns:
+        None
+
+    Raises:
+        asyncio.CancelledError: If the cancellation event has been set.
+    """
+    if not cancel_event.is_set():
+        return
+    if status_entry is not None:
+        status_entry["status"] = "cancelled"
+        status_entry["error_msg"] = ""
+    raise asyncio.CancelledError
 
 
 async def _validate_session_owner(
@@ -453,7 +477,7 @@ async def _monitor_download_progress(
     download_future: asyncio.Future[DownloadResult],
     progress_queue: asyncio.Queue[DownloadProgress],
     status_entry: StatusEntry,
-    message: SafeMessage,
+    refresh: "Callable[[], Coroutine[None, None, None]]",
     format_id: str,
     short_id: str,
     start_time: float,
@@ -468,7 +492,7 @@ async def _monitor_download_progress(
         progress_queue: Queue receiving yt-dlp progress payloads from the
             download thread.
         status_entry: Mutable :class:`StatusEntry` dict tracking download progress.
-        message: Telegram message used for status edits.
+        refresh: Async callable that re-renders the shared status panel.
         format_id: yt-dlp format selector (for display).
         short_id: Session identifier (for logging).
         start_time: Unix timestamp when the download phase started.
@@ -476,68 +500,71 @@ async def _monitor_download_progress(
     Returns:
         The ``DownloadResult`` produced by the download future on completion.
     """
-    last_ui_update = 0.0
     last_terminal_update = 0.0
-    await message.edit_text(
-        build_panel_text([status_entry], "📋 **Media**"),
-    )
+    await refresh()
     logger.info("[%s] phase=downloading", short_id)
 
-    while not download_future.done():
-        drained = False
-        while True:
+    try:
+        while not download_future.done():
+            drained = False
+            while True:
+                try:
+                    update = progress_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+                drained = True
+                for update_key, entry_key in (
+                    ("downloaded_bytes", "current_bytes"),
+                    ("total_bytes", "total_bytes"),
+                    ("speed", "speed"),
+                    ("eta", "eta"),
+                ):
+                    val = update.get(update_key)
+                    if isinstance(val, (int, float)):
+                        status_entry[entry_key] = float(val)  # type: ignore[literal-required]
+
+                # Use total_bytes_estimate as fallback when total_bytes is unknown.
+                if status_entry["total_bytes"] == 0.0:
+                    tbest = update.get("total_bytes_estimate")
+                    if isinstance(tbest, (int, float)):
+                        status_entry["total_bytes"] = float(tbest)
+
+                dl = status_entry["current_bytes"]
+                tot = status_entry["total_bytes"]
+                status_entry["progress_pct"] = (dl * 100.0 / tot) if tot > 0 else 0.0
+                status_entry["elapsed"] = time.time() - start_time
+
+            now = time.time()
+            if drained:
+                await refresh()
+
+            if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
+                logger.info(
+                    "[%s] phase=downloading progress=%.1f%% downloaded=%.2fMB",
+                    short_id,
+                    status_entry["progress_pct"],
+                    status_entry["current_bytes"] / (1024 * 1024),
+                )
+                last_terminal_update = now
+
+            await asyncio.sleep(0.2)
+
+        return cast(DownloadResult, await download_future)
+    except asyncio.CancelledError:
+        if not download_future.done():
+            download_future.cancel()
             try:
-                update = progress_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-
-            drained = True
-            for update_key, entry_key in (
-                ("downloaded_bytes", "current_bytes"),
-                ("total_bytes", "total_bytes"),
-                ("speed", "speed"),
-                ("eta", "eta"),
-            ):
-                val = update.get(update_key)
-                if isinstance(val, (int, float)):
-                    status_entry[entry_key] = float(val)  # type: ignore[literal-required]
-
-            # Use total_bytes_estimate as fallback when total_bytes is unknown.
-            if status_entry["total_bytes"] == 0.0:
-                tbest = update.get("total_bytes_estimate")
-                if isinstance(tbest, (int, float)):
-                    status_entry["total_bytes"] = float(tbest)
-
-            dl = status_entry["current_bytes"]
-            tot = status_entry["total_bytes"]
-            status_entry["progress_pct"] = (dl * 100.0 / tot) if tot > 0 else 0.0
-            status_entry["elapsed"] = time.time() - start_time
-
-        now = time.time()
-        if drained and now - last_ui_update >= STATUS_UPDATE_INTERVAL_SECONDS:
-            await message.edit_text(
-                build_panel_text([status_entry], "📋 **Media**"),
-            )
-            last_ui_update = now
-
-        if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
-            logger.info(
-                "[%s] phase=downloading progress=%.1f%% downloaded=%.2fMB",
-                short_id,
-                status_entry["progress_pct"],
-                status_entry["current_bytes"] / (1024 * 1024),
-            )
-            last_terminal_update = now
-
-        await asyncio.sleep(0.2)
-
-    return cast(DownloadResult, await download_future)
+                await download_future
+            except (asyncio.CancelledError, Exception):
+                pass
+        raise
 
 
 async def _monitor_aria2_downloads(
     gids: list[str],
     status_entry: StatusEntry,
-    message: SafeMessage,
+    refresh: "Callable[[], Coroutine[None, None, None]]",
     format_id: str,
     short_id: str,
     start_time: float,
@@ -552,7 +579,7 @@ async def _monitor_aria2_downloads(
     Args:
         gids: aria2c download GIDs to monitor — one per stream.
         status_entry: Mutable :class:`StatusEntry` dict used for progress display.
-        message: Telegram message to update with download progress.
+        refresh: Async callable that re-renders the shared status panel.
         format_id: Format selector string used in the status display.
         short_id: Session identifier for log context.
         start_time: Unix timestamp when the download phase started.
@@ -564,11 +591,8 @@ async def _monitor_aria2_downloads(
         RuntimeError: When any aria2c download reports an error or is removed
             externally before completion.
     """
-    last_ui_update = 0.0
     last_terminal_update = 0.0
-    await message.edit_text(
-        build_panel_text([status_entry], "📋 **Media**"),
-    )
+    await refresh()
 
     while True:
         total_bytes = 0.0
@@ -613,11 +637,8 @@ async def _monitor_aria2_downloads(
         status_entry["elapsed"] = time.time() - start_time
 
         now = time.time()
-        if now - last_ui_update >= STATUS_UPDATE_INTERVAL_SECONDS:
-            await message.edit_text(
-                build_panel_text([status_entry], "📋 **Media**"),
-            )
-            last_ui_update = now
+        if not all_done:
+            await refresh()
 
         if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
             logger.info(
@@ -635,9 +656,7 @@ async def _monitor_aria2_downloads(
             status_entry["eta"] = 0.0
             status_entry["progress_pct"] = 100.0
             status_entry["elapsed"] = time.time() - start_time
-            await message.edit_text(
-                build_panel_text([status_entry], "📋 **Media**"),
-            )
+            await refresh()
             return
 
         await asyncio.sleep(2.0)
@@ -650,7 +669,7 @@ async def _download_via_aria2c(
     convert_to_mp3: bool,
     convert_to_mp4: bool,
     status_entry: StatusEntry,
-    message: SafeMessage,
+    refresh: "Callable[[], Coroutine[None, None, None]]",
     short_id: str,
     start_time: float,
 ) -> DownloadResult:
@@ -661,8 +680,8 @@ async def _download_via_aria2c(
     1. yt-dlp ``extract_info(download=False)`` resolves direct stream URLs.
     2. Each stream is submitted to the running aria2c RPC daemon via
        :func:`utils.aria2_client.add_uri`.
-    3. :func:`_monitor_aria2_downloads` polls for progress, updating the
-       Telegram status message at :data:`STATUS_UPDATE_INTERVAL_SECONDS`.
+     3. :func:`_monitor_aria2_downloads` polls for progress, updating the
+         shared Telegram status panel via the central per-chat refresh gate.
     4. :func:`postprocess_aria2_download` merges / transcodes the downloaded
        files with ffmpeg and returns a :class:`DownloadResult`.
 
@@ -676,7 +695,7 @@ async def _download_via_aria2c(
         convert_to_mp3: ``True`` to transcode the audio stream to MP3.
         convert_to_mp4: ``True`` to remux the video output to an MP4 container.
         status_entry: Mutable :class:`StatusEntry` dict used for progress display.
-        message: Telegram message to update with progress.
+        refresh: Async callable that re-renders the shared status panel.
         short_id: Session identifier for log context.
         start_time: Unix timestamp when the download phase started.
 
@@ -714,16 +733,8 @@ async def _download_via_aria2c(
 
     stream_paths = [str(DOWNLOAD_DIR_PATH / s["filename"]) for s in streams]
 
-    try:
-        await _monitor_aria2_downloads(
-            gids,
-            status_entry,
-            message,
-            format_id,
-            short_id,
-            start_time,
-        )
-    except Exception:
+    async def _cleanup_partial_downloads() -> None:
+        """Cancels queued aria2 downloads and removes any partial files."""
         for gid in gids:
             try:
                 await _aria2.remove_download(gid)
@@ -734,11 +745,24 @@ async def _download_via_aria2c(
                 await remove_file(path)
             except OSError:
                 pass
+
+    try:
+        await _monitor_aria2_downloads(
+            gids,
+            status_entry,
+            refresh,
+            format_id,
+            short_id,
+            start_time,
+        )
+    except asyncio.CancelledError:
+        await _cleanup_partial_downloads()
+        raise
+    except Exception:
+        await _cleanup_partial_downloads()
         raise
 
-    await message.edit_text(
-        f"⚙️ **Processing media...**\n**Format:** `{format_id}`",
-    )
+    await refresh()
     logger.info("[%s] phase=postprocessing", short_id)
 
     return await postprocess_aria2_download(
@@ -783,15 +807,17 @@ async def _execute_download(
     """
     ytdl_state = get_ytdl_state(client)
     _cmd_msg_id: int | None = ytdl_state[short_id].get("command_message_id")
+    owner_id = ytdl_state[short_id].get("user_id")
 
-    await query.message.edit_text(
-        f"🔎 **Resolving metadata...**\n**Format:** `{format_id}`",
-    )
-    logger.info("[%s] phase=resolving-metadata", short_id)
+    chat_id = query.message.chat.id
+    state = get_chat_state(chat_id)
+    cancel_event = asyncio.Event()
+    current_task = asyncio.current_task()
 
     file_path: str | None = None
     thumbnail_path: str | None = None
     dl_info: DownloadResult | None = None
+    download_future: asyncio.Task[DownloadResult] | None = None
     _dl_start: float = time.time()
     status_entry: StatusEntry = {
         "id": short_id,
@@ -808,6 +834,40 @@ async def _execute_download(
         "bt_leechers": 0,
     }
 
+    # Register in shared panel and refresh (delete old panel, send fresh one).
+    async with state.lock:
+        state.generic_entries[short_id] = status_entry
+        if current_task is not None:
+            state.generic_tasks[short_id] = GenericTaskEntry(
+                task=current_task,
+                user_id=owner_id if isinstance(owner_id, int) else 0,
+                kind="ytdl",
+                cancel_event=cancel_event,
+            )
+        if state.status_message is not None:
+            try:
+                await state.status_message.delete()
+            except Exception:
+                pass
+            state.status_message = None
+        state.last_edit = 0.0
+        await refresh_status_message(client, chat_id, state, reply_to_message_id=query.message.id)
+
+    # Delete the callback query's inline keyboard message since the shared
+    # panel now serves as the status display.
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+    async def _refresh() -> None:
+        async with state.lock:
+            if state.status_message is None:
+                state.last_edit = 0.0
+            await refresh_status_message(client, chat_id, state)
+
+    logger.info("[%s] phase=resolving-metadata", short_id)
+
     try:
         _use_ytdlp = not _aria2.is_available()
         if not _use_ytdlp:
@@ -820,7 +880,7 @@ async def _execute_download(
                     convert_to_mp3,
                     convert_to_mp4,
                     status_entry,
-                    query.message,
+                    _refresh,
                     short_id,
                     _dl_start,
                 )
@@ -855,15 +915,14 @@ async def _execute_download(
                 download_future,
                 progress_queue,
                 status_entry,
-                query.message,
+                _refresh,
                 format_id,
                 short_id,
                 _dl_start,
             )
 
-            await query.message.edit_text(
-                f"⚙️ **Processing media...**\n**Format:** `{format_id}`",
-            )
+            status_entry["status"] = "processing"
+            await _refresh()
             logger.info("[%s] phase=processing", short_id)
 
         assert dl_info is not None, "dl_info must be set by aria2c or yt-dlp path"
@@ -872,14 +931,17 @@ async def _execute_download(
         if not file_path:
             raise OSError("Download completed without a valid file path")
 
-        await query.message.edit_text("📤 **Uploading...**")
-        logger.info("[%s] phase=uploading path=%s", short_id, file_path)
-
-        await query.message.edit_text("📤 **Uploading...**")
+        status_entry["status"] = "uploading"
+        status_entry["progress_pct"] = 0.0
+        status_entry["current_bytes"] = 0.0
+        status_entry["total_bytes"] = 0.0
+        status_entry["speed"] = 0.0
+        status_entry["eta"] = 0.0
+        status_entry["elapsed"] = 0.0
+        await _refresh()
         logger.info("[%s] phase=uploading path=%s", short_id, file_path)
 
         _up_start: float = time.time()
-        _up_last_edit: float = 0.0
         _up_last_bytes: int = 0
         _up_last_tick: float = _up_start
 
@@ -893,12 +955,10 @@ async def _execute_download(
             Returns:
                 None
             """
-            nonlocal _up_last_edit, _up_last_bytes, _up_last_tick
+            _raise_if_ytdl_cancelled(cancel_event, status_entry)
+            nonlocal _up_last_bytes, _up_last_tick
 
             now = time.time()
-            if now - _up_last_edit < STATUS_UPDATE_INTERVAL_SECONDS and current < total:
-                return
-            _up_last_edit = now
 
             tick_delta = now - _up_last_tick
             up_elapsed = now - _up_start
@@ -920,9 +980,7 @@ async def _execute_download(
             status_entry["speed"] = speed
             status_entry["eta"] = eta
             status_entry["elapsed"] = up_elapsed
-            await query.message.edit_text(
-                build_panel_text([status_entry], "📋 **Media**"),
-            )
+            await _refresh()
 
         # Sanitize title for use in file_name: strip path separators.
         safe_title = dl_info["title"].replace("/", "_").replace("\\", "_")
@@ -998,14 +1056,34 @@ async def _execute_download(
                     progress=_ytdl_upload_progress,
                 )
 
-        await query.message.edit_text("✅ **Completed**")
+        _raise_if_ytdl_cancelled(cancel_event, status_entry)
+        status_entry["status"] = "done"
+        status_entry["progress_pct"] = 100.0
+        await _refresh()
         logger.info("[%s] phase=completed", short_id)
-        await asyncio.sleep(2.0)
-        await query.message.delete()
 
+    except asyncio.CancelledError:
+        cancel_event.set()
+        if download_future is not None and not download_future.done():
+            download_future.cancel()
+            try:
+                await download_future
+            except (asyncio.CancelledError, Exception):
+                pass
+        status_entry["status"] = "cancelled"
+        status_entry["error_msg"] = ""
+        try:
+            await _refresh()
+        except Exception:
+            pass
     except (DownloadError, OSError, RuntimeError, ValueError) as err:
         logger.error("ytdl error: %s", err, exc_info=True)
-        await query.message.edit_text(f"❌ **An error occurred:**\n`{err}`")
+        status_entry["status"] = "error"
+        status_entry["error_msg"] = str(err)[:150]
+        try:
+            await _refresh()
+        except Exception:
+            pass
 
     finally:
         if file_path and await file_exists(file_path):
@@ -1016,6 +1094,26 @@ async def _execute_download(
 
         if short_id in ytdl_state:
             del ytdl_state[short_id]
+
+        # Deregister from shared panel and clean up if no tasks remain.
+        _final_msg: SafeMessage | None = None
+        async with state.lock:
+            state.generic_tasks.pop(short_id, None)
+            state.generic_entries.pop(short_id, None)
+            if not state.entries and not state.generic_entries and state.status_message is not None:
+                _final_msg = state.status_message
+                state.status_message = None
+            elif state.generic_entries or state.entries:
+                state.last_edit = 0.0
+                try:
+                    await refresh_status_message(client, chat_id, state)
+                except Exception:
+                    pass
+        if _final_msg is not None:
+            try:
+                await _final_msg.delete()
+            except Exception:
+                pass
 
 
 @on_callback_query(r"^ytdl_dl_([a-f0-9]{8})_(.*)$")

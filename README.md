@@ -58,6 +58,7 @@ bot_token = "123456789:your-bot-token"
 admins = [123456789]
 upload_mode = "document"
 download_dir = "downloads"
+status_message_edit_interval = 10.0
 ```
 
 4. Start the bot:
@@ -79,6 +80,8 @@ The bot reads `config.toml` at startup and exits immediately if required values 
 - `upload_mode`: `"document"` or `"smart"`
 - `download_dir`: directory used for downloads and temporary upload staging
   The config loader also accepts `DOWNLOAD_DIR` as an alias.
+- `status_message_edit_interval`: minimum seconds between edits of the shared per-chat status panel
+   Invalid, zero, or negative values fall back to the default `10.0` seconds.
 
 `upload_mode = "smart"` makes Telegram uploads try media-aware send methods such as photo, video, or audio. `"document"` always sends raw files.
 

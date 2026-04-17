@@ -29,17 +29,19 @@ from core.handler import command, on_callback_query
 from core.message import SafeCallbackQuery, SafeMessage
 from utils.aria2_client import (
     Aria2Status,
+    GenericTaskEntry,
     add_uri,
     filename_from_aria2,
     filepath_from_aria2,
+    get_chat_state,
     get_option,
     is_available,
+    refresh_status_message,
     remove_download,
     tell_status,
 )
 from utils.download_upload import (
     StatusEntry,
-    build_panel_text,
     cleanup_file,
     format_duration,
     format_size,
@@ -65,13 +67,32 @@ try:
 except ValueError:
     _DOWNLOAD_DIR_HINT = str(_DOWNLOADS_DIR)
 
-_STATUS_EDIT_INTERVAL_SECONDS: float = 10.0
 _URL_POLL_INTERVAL_SECONDS: float = 3.0
 _FLOODWAIT_MAX_RETRIES: int = 3
-_STATUS_HEADER: str = "📋 **Uploads**"
 
-# Maps chat_id → {upload_id: (task, status_msg)} for active /upload operations.
-_active_uploads: dict[int, dict[str, tuple[asyncio.Task[None], SafeMessage]]] = {}
+
+def _raise_if_cancelled(
+    cancel_event: asyncio.Event,
+    status_entry: StatusEntry | None = None,
+) -> None:
+    """Raises ``CancelledError`` once an upload cancellation has been requested.
+
+    Args:
+        cancel_event: Event set by the cancel command.
+        status_entry: Optional status entry to mark as cancelled before aborting.
+
+    Returns:
+        None
+
+    Raises:
+        asyncio.CancelledError: If the cancel event has been set.
+    """
+    if not cancel_event.is_set():
+        return
+    if status_entry is not None:
+        status_entry["status"] = "cancelled"
+        status_entry["error_msg"] = ""
+    raise asyncio.CancelledError
 
 
 class _GdlistSession(TypedDict):
@@ -331,9 +352,9 @@ async def _upload_folder(
     client: Client,
     message: SafeMessage,
     upload_id: str,
-    status_msg: SafeMessage,
     folder_path: Path,
     dest: str,
+    cancel_event: asyncio.Event,
 ) -> None:
     """Uploads all files in a local directory tree to Telegram or Google Drive.
 
@@ -358,24 +379,23 @@ async def _upload_folder(
         client: Active Pyrogram bot client.
         message: Originating command message (used for ``chat_id`` and reply).
         upload_id: Short hex ID shown in the panel for ``/cancel`` support.
-        status_msg: Pre-created status message to edit throughout the job.
         folder_path: Absolute path of the local directory to upload.
         dest: Upload destination — ``"tg"`` for Telegram or ``"gd"`` for
             Google Drive.
+        cancel_event: Event signalling the upload should stop as soon as possible.
 
     Returns:
         None
     """
     chat_id = message.chat.id
+    state = get_chat_state(chat_id)
     folder_start = time.time()
 
     # ── Collect files ────────────────────────────────────────────────────────
     all_files = await asyncio.to_thread(_collect_folder_files, folder_path)
 
     if not all_files:
-        await status_msg.edit_text(
-            f"❌ **Folder is empty:** `{folder_path.name}` contains no files."
-        )
+        await message.reply_text(f"❌ **Folder is empty:** `{folder_path.name}` contains no files.")
         return
 
     total_files = len(all_files)
@@ -396,17 +416,20 @@ async def _upload_folder(
         bt_leechers=0,
     )
 
+    # Register this entry in the shared panel so it appears alongside downloads.
+    async with state.lock:
+        state.generic_entries[upload_id] = current_entry
+
     success_count = 0
     success_items: list[tuple[str, str]] = []  # (rel_path, link)
     failed_rels: list[tuple[str, str]] = []  # (rel_path, error_msg)
     total_bytes_done: float = 0.0
-    _last_panel_edit: float = 0.0
 
     async def _refresh_panel(file_idx: int, force: bool = False) -> None:
-        """Edits the status message with the current file's progress.
+        """Edits the shared status panel with the current file's progress.
 
-        Rate-limited to one edit per ``_STATUS_EDIT_INTERVAL_SECONDS`` unless
-        ``force`` is ``True``.
+        Uses the shared per-chat status timer managed by
+        :func:`refresh_status_message`.
 
         Args:
             file_idx: Zero-based index of the file currently being processed.
@@ -415,14 +438,11 @@ async def _upload_folder(
         Returns:
             None
         """
-        nonlocal _last_panel_edit
-        now = time.time()
-        if not force and now - _last_panel_edit < _STATUS_EDIT_INTERVAL_SECONDS:
-            return
-        _last_panel_edit = now
-        header = f"📁 **Uploading: {folder_path.name} — {file_idx + 1}/{total_files}**"
-        panel = build_panel_text([current_entry], header)
-        await status_msg.edit_text(panel)
+        _raise_if_cancelled(cancel_event, current_entry)
+        async with state.lock:
+            if force and state.status_message is None:
+                state.last_edit = 0.0
+            await refresh_status_message(client, chat_id, state)
 
     # ── Google Drive setup ───────────────────────────────────────────────────
     # Maps relative directory path → Drive folder ID.
@@ -466,13 +486,16 @@ async def _upload_folder(
 
     # Pre-create all Drive sub-directories (including empty ones).
     if dest == "gd":
-        await status_msg.edit_text("⏳ **Preparing folder structure on Google Drive…**")
+        current_entry["filename"] = "📁 Preparing Drive folder structure…"
+        current_entry["status"] = "pending"
+        await _refresh_panel(0, force=True)
         # Create the top-level wrapper folder named after the local folder.
         root_drive_id = await create_drive_folder(
             folder_path.name, parent_folder_id=GDRIVE_FOLDER_ID or None
         )
         seen_dirs: set[str] = set()
         for _, rel in all_files:
+            _raise_if_cancelled(cancel_event, current_entry)
             parts_path = rel.split("/")[:-1]  # directory components only
             for depth in range(1, len(parts_path) + 1):
                 dir_key = "/".join(parts_path[:depth])
@@ -483,6 +506,7 @@ async def _upload_folder(
         # Also create empty leaf directories (they may have no files under them).
         all_subdirs = await asyncio.to_thread(_collect_all_subdirs, folder_path)
         for sub_rel in all_subdirs:
+            _raise_if_cancelled(cancel_event, current_entry)
             if sub_rel not in seen_dirs:
                 seen_dirs.add(sub_rel)
                 await _ensure_drive_path(sub_rel)
@@ -491,6 +515,7 @@ async def _upload_folder(
     for file_idx, (file_abs, rel) in enumerate(all_files):
         # Check cancellation between files.
         await asyncio.sleep(0)  # yield to event loop so cancellation can be raised
+        _raise_if_cancelled(cancel_event, current_entry)
 
         # Reset the rolling entry for this file.
         current_entry["filename"] = rel
@@ -546,6 +571,7 @@ async def _upload_folder(
             Returns:
                 None
             """
+            _raise_if_cancelled(cancel_event, current_entry)
             now = time.time()
             tick_delta = now - _state[1]
             elapsed = now - _start
@@ -580,7 +606,9 @@ async def _upload_folder(
                     file_name=file_name_only,
                     folder_id=parent_id or None,
                     progress_callback=_file_progress,
+                    cancel_event=cancel_event,
                 )
+                _raise_if_cancelled(cancel_event, current_entry)
                 _item_link = gd_result.get("webViewLink", "") or ""
 
             else:
@@ -699,6 +727,7 @@ async def _upload_folder(
                 try:
                     while True:
                         try:
+                            _raise_if_cancelled(cancel_event, current_entry)
                             try:
                                 _tg_sent = await _send_tg(media_type)
                             except FloodWait:
@@ -708,6 +737,7 @@ async def _upload_folder(
                                     _tg_sent = await _send_tg("document")
                                 else:
                                     raise
+                            _raise_if_cancelled(cancel_event, current_entry)
                             break
                         except FloodWait as fw:
                             _fw_attempts += 1
@@ -721,6 +751,7 @@ async def _upload_folder(
                             )
                             await _refresh_panel(file_idx, force=True)
                             await asyncio.sleep(_fw_secs)
+                            _raise_if_cancelled(cancel_event, current_entry)
                             current_entry["status"] = "uploading"
                             current_entry["error_msg"] = ""
                 finally:
@@ -746,6 +777,7 @@ async def _upload_folder(
             await _refresh_panel(file_idx, force=True)
 
     # ── Post-upload: set Drive permission once on root ───────────────────────
+    _raise_if_cancelled(cancel_event, current_entry)
     if dest == "gd" and GDRIVE_FOLDER_ID:
         try:
             await set_public_permission(GDRIVE_FOLDER_ID)
@@ -779,7 +811,7 @@ async def _upload_folder(
         lines.append(f"\n❌ **Failed ({len(failed_rels)}):**")
         for n, (fr_rel, fr_err) in enumerate(failed_rels, start=1):
             lines.append(f"{n}. `{fr_rel}` — {fr_err}")
-    await status_msg.delete()
+    _raise_if_cancelled(cancel_event, current_entry)
     await message.reply_text("\n".join(lines))
 
 
@@ -824,7 +856,12 @@ def get_active_upload_ids(chat_id: int) -> list[str]:
     Returns:
         List of short hex upload ID strings.
     """
-    return list(_active_uploads.get(chat_id, {}).keys())
+    state = get_chat_state(chat_id)
+    return [
+        upload_id
+        for upload_id, op in state.generic_tasks.items()
+        if op.kind == "upload" and not op.task.done()
+    ]
 
 
 async def cancel_upload(chat_id: int, upload_id: str) -> bool:
@@ -837,12 +874,13 @@ async def cancel_upload(chat_id: int, upload_id: str) -> bool:
     Returns:
         ``True`` if the upload was found and its task cancelled, ``False`` otherwise.
     """
-    entry = _active_uploads.get(chat_id, {}).get(upload_id)
-    if entry is None:
+    state = get_chat_state(chat_id)
+    op = state.generic_tasks.get(upload_id)
+    if op is None or op.kind != "upload" or op.task.done():
         return False
-    task, _ = entry
-    if not task.done():
-        task.cancel()
+    if op.cancel_event is not None:
+        op.cancel_event.set()
+    op.task.cancel()
     return True
 
 
@@ -863,7 +901,7 @@ async def upload_command(client: Client, message: SafeMessage) -> None:
     Reads destination flags via ``message.flags`` (``"gd"`` → Google Drive,
     default → Telegram) and non-flag arguments via ``message.args``, generates
     a short upload ID, spawns ``_run_upload`` as a cancellable task, and
-    registers it in ``_active_uploads`` so the user can stop it with
+    registers it in the shared per-chat operation registry so the user can stop it with
     ``/cancel``.
 
     Args:
@@ -903,11 +941,41 @@ async def upload_command(client: Client, message: SafeMessage) -> None:
     chat_id = message.chat.id
     upload_id = uuid.uuid4().hex[:8]
     cancel_event = asyncio.Event()
-    status_msg = await message.reply_text(f"⏳ **Preparing...** | ID: `{upload_id}`")
+    initial_entry: StatusEntry = {
+        "id": upload_id,
+        "filename": "preparing…",
+        "status": "pending",
+        "progress_pct": 0.0,
+        "current_bytes": 0.0,
+        "total_bytes": 0.0,
+        "speed": 0.0,
+        "eta": 0.0,
+        "elapsed": 0.0,
+        "error_msg": "",
+        "bt_seeders": 0,
+        "bt_leechers": 0,
+    }
+    state = get_chat_state(chat_id)
+    async with state.lock:
+        state.generic_entries[upload_id] = initial_entry
+        if state.status_message is not None:
+            try:
+                await state.status_message.delete()
+            except Exception:
+                pass
+            state.status_message = None
+        state.last_edit = 0.0
+        await refresh_status_message(client, chat_id, state, reply_to_message_id=message.id)
     task: asyncio.Task[None] = asyncio.create_task(
-        _run_upload(client, message, upload_id, status_msg, cancel_event, dest, filtered_args)
+        _run_upload(client, message, upload_id, initial_entry, cancel_event, dest, filtered_args)
     )
-    _active_uploads.setdefault(chat_id, {})[upload_id] = (task, status_msg)
+    async with state.lock:
+        state.generic_tasks[upload_id] = GenericTaskEntry(
+            task=task,
+            user_id=message.from_user.id if message.from_user else 0,
+            kind="upload",
+            cancel_event=cancel_event,
+        )
     await task
 
 
@@ -915,7 +983,7 @@ async def _run_upload(
     client: Client,
     message: SafeMessage,
     upload_id: str,
-    status_msg: SafeMessage,
+    status_entry: StatusEntry,
     cancel_event: asyncio.Event,
     dest: str,
     args: list[str],
@@ -930,9 +998,11 @@ async def _run_upload(
         client: Active bot client.
         message: Originating command message.
         upload_id: Short hex ID shown in the status panel for ``/cancel``.
-        status_msg: Pre-created status message to edit throughout the job.
-        cancel_event: Async event signalling the Drive upload to abort after
-            its current chunk.
+        status_entry: Live :class:`StatusEntry` already registered in the
+            shared per-chat panel by the caller.  Mutations to this dict are
+            immediately reflected on the next panel refresh.
+        cancel_event: Async event signalling the current operation should abort
+            as soon as possible.
         dest: Upload destination — ``"tg"`` for Telegram or ``"gd"`` for
             Google Drive.
         args: Remaining command arguments after flag stripping (path or URL).
@@ -942,6 +1012,7 @@ async def _run_upload(
     """
     reply = message.reply_to_message
     chat_id = message.chat.id
+    state = get_chat_state(chat_id)
 
     file_path: Path | None = None
     file_name: str = ""
@@ -949,31 +1020,26 @@ async def _run_upload(
     gid: str | None = None
     op_start: float = time.time()
 
-    status_entry: StatusEntry = {
-        "id": upload_id,
-        "filename": "preparing…",
-        "status": "pending",
-        "progress_pct": 0.0,
-        "current_bytes": 0.0,
-        "total_bytes": 0.0,
-        "speed": 0.0,
-        "eta": 0.0,
-        "elapsed": 0.0,
-        "error_msg": "",
-        "bt_seeders": 0,
-        "bt_leechers": 0,
-    }
+    async def _update_panel(*, force: bool = False) -> None:
+        """Refreshes the shared per-chat status panel.
+
+        Args:
+            force: When ``True``, bypasses the shared edit rate limit.
+
+        Returns:
+            None
+        """
+        async with state.lock:
+            if force and state.status_message is None:
+                state.last_edit = 0.0
+            await refresh_status_message(client, chat_id, state)
 
     # Rate-limited state for the TG-reply download progress callback.
-    _dl_last_edit: float = 0.0
     _dl_last_bytes: int = 0
     _dl_last_tick: float = op_start
 
     async def _tg_dl_progress(current: int, total: int) -> None:
         """Updates the status panel during a Telegram-reply download.
-
-        Rate-limited to one edit per ``_STATUS_EDIT_INTERVAL_SECONDS``.
-        The first tick always goes through immediately.
 
         Args:
             current: Bytes downloaded so far.
@@ -982,16 +1048,10 @@ async def _run_upload(
         Returns:
             None
         """
-        nonlocal _dl_last_edit, _dl_last_bytes, _dl_last_tick
+        _raise_if_cancelled(cancel_event, status_entry)
+        nonlocal _dl_last_bytes, _dl_last_tick
 
         now = time.time()
-        if (
-            _dl_last_edit != 0.0
-            and now - _dl_last_edit < _STATUS_EDIT_INTERVAL_SECONDS
-            and current < total
-        ):
-            return
-        _dl_last_edit = now
 
         tick_delta = now - _dl_last_tick
         elapsed = now - op_start
@@ -1013,14 +1073,14 @@ async def _run_upload(
         status_entry["speed"] = speed
         status_entry["eta"] = eta
         status_entry["elapsed"] = elapsed
-        await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
+        await _update_panel(force=True)
 
     try:
         # ── Determine file source ───────────────────────────────────────────
         if reply is not None:
             media_name = _media_file_name(reply)
             if media_name is None:
-                await status_msg.edit_text("❌ The replied message contains no downloadable media.")
+                await message.reply_text("❌ The replied message contains no downloadable media.")
                 return
 
             file_name = media_name
@@ -1028,8 +1088,9 @@ async def _run_upload(
             dest_path = str(_DOWNLOADS_DIR / file_name)
 
             status_entry["status"] = "downloading"
-            await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
+            await _update_panel(force=True)
             downloaded = await reply.download(file_name=dest_path, progress=_tg_dl_progress)
+            _raise_if_cancelled(cancel_event, status_entry)
             file_path = Path(str(downloaded))
             temp_downloaded = True
 
@@ -1039,13 +1100,13 @@ async def _run_upload(
             if path_arg.lower().startswith(("http://", "https://")):
                 # ── URL mode via aria2c ───────────────────────────────────────
                 if not validate_url(path_arg):
-                    await status_msg.edit_text(
+                    await message.reply_text(
                         "❌ **Invalid URL.** Only public HTTP/HTTPS URLs are permitted."
                     )
                     return
 
                 if not is_available():
-                    await status_msg.edit_text(
+                    await message.reply_text(
                         "❌ **aria2c is not available.** URL downloads require the "
                         "aria2c daemon to be running."
                     )
@@ -1072,13 +1133,12 @@ async def _run_upload(
 
                     status_entry["filename"] = file_name or path_arg.split("/")[-1]
                     status_entry["status"] = "downloading"
-                    await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
+                    await _update_panel(force=True)
 
                     last_poll_status: Aria2Status = {}  # type: ignore[assignment]
                     aria2_state: str = ""
-                    url_last_edit: float = 0.0
-
                     while True:
+                        _raise_if_cancelled(cancel_event, status_entry)
                         try:
                             last_poll_status = await tell_status(gid)
                         except Exception:
@@ -1105,19 +1165,14 @@ async def _run_upload(
                                 (total_url - completed_url) / speed_url if speed_url > 0 else 0.0
                             )
                             elapsed_url = time.time() - url_dl_start
-                            now = time.time()
-                            if now - url_last_edit >= _STATUS_EDIT_INTERVAL_SECONDS:
-                                url_last_edit = now
-                                status_entry["status"] = "downloading"
-                                status_entry["progress_pct"] = pct_url
-                                status_entry["current_bytes"] = float(completed_url)
-                                status_entry["total_bytes"] = float(total_url)
-                                status_entry["speed"] = float(speed_url)
-                                status_entry["eta"] = eta_url
-                                status_entry["elapsed"] = elapsed_url
-                                await status_msg.edit_text(
-                                    build_panel_text([status_entry], _STATUS_HEADER)
-                                )
+                            status_entry["status"] = "downloading"
+                            status_entry["progress_pct"] = pct_url
+                            status_entry["current_bytes"] = float(completed_url)
+                            status_entry["total_bytes"] = float(total_url)
+                            status_entry["speed"] = float(speed_url)
+                            status_entry["eta"] = eta_url
+                            status_entry["elapsed"] = elapsed_url
+                            await _update_panel()
 
                         await asyncio.sleep(_URL_POLL_INTERVAL_SECONDS)
 
@@ -1127,11 +1182,11 @@ async def _run_upload(
                             str(last_poll_status.get("errorMessage", ""))
                             or f"error code {last_poll_status.get('errorCode', '?')}"
                         )
-                        await status_msg.edit_text(f"❌ **Download failed:** `{err_msg}`")
+                        await message.reply_text(f"❌ **Download failed:** `{err_msg}`")
                         return
 
                     if aria2_state == "removed":
-                        await status_msg.edit_text("❌ **Download was cancelled.**")
+                        await message.reply_text("❌ **Download was cancelled.**")
                         return
 
                     # Locate the downloaded file.
@@ -1141,7 +1196,7 @@ async def _run_upload(
                         aria2_dl_path = await filepath_from_aria2(fresh_status)
 
                     if aria2_dl_path is None:
-                        await status_msg.edit_text("❌ **Downloaded file could not be located.**")
+                        await message.reply_text("❌ **Downloaded file could not be located.**")
                         return
 
                     file_path = Path(aria2_dl_path)
@@ -1161,7 +1216,7 @@ async def _run_upload(
                 requested = _resolve_path_in_download_dir(path_arg)
 
                 if requested is None:
-                    await status_msg.edit_text(
+                    await message.reply_text(
                         "❌ **Invalid path.** Only files inside the configured "
                         "download directory are permitted."
                     )
@@ -1174,14 +1229,14 @@ async def _run_upload(
                         client,
                         message,
                         upload_id,
-                        status_msg,
                         requested,
                         dest,
+                        cancel_event,
                     )
                     return
 
                 if not await is_file(requested):
-                    await status_msg.edit_text(f"❌ **File not found:** `{path_arg}`")
+                    await message.reply_text(f"❌ **File not found:** `{path_arg}`")
                     return
 
                 file_path = requested
@@ -1194,7 +1249,6 @@ async def _run_upload(
         if dest == "gd":
             # ── Google Drive ──────────────────────────────────────────────────
             gd_start: float = time.time()
-            gd_last_edit: float = 0.0
             gd_last_bytes: int = 0
             gd_last_tick: float = gd_start
 
@@ -1205,7 +1259,7 @@ async def _run_upload(
             status_entry["speed"] = 0.0
             status_entry["eta"] = 0.0
             status_entry["elapsed"] = 0.0
-            await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
+            await _update_panel(force=True)
 
             async def _gd_progress(current: int, total: int) -> None:
                 """Updates the status panel during a Google Drive upload.
@@ -1217,12 +1271,10 @@ async def _run_upload(
                 Returns:
                     None
                 """
-                nonlocal gd_last_edit, gd_last_bytes, gd_last_tick
+                _raise_if_cancelled(cancel_event, status_entry)
+                nonlocal gd_last_bytes, gd_last_tick
 
                 now = time.time()
-                if now - gd_last_edit < _STATUS_EDIT_INTERVAL_SECONDS and current < total:
-                    return
-                gd_last_edit = now
 
                 tick_delta = now - gd_last_tick
                 gd_elapsed = now - gd_start
@@ -1244,7 +1296,7 @@ async def _run_upload(
                 status_entry["speed"] = speed
                 status_entry["eta"] = eta
                 status_entry["elapsed"] = gd_elapsed
-                await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
+                await _update_panel()
 
             result: DriveFileResult = await upload_to_drive(
                 file_path=file_path,
@@ -1252,13 +1304,15 @@ async def _run_upload(
                 progress_callback=_gd_progress,
                 cancel_event=cancel_event,
             )
+            _raise_if_cancelled(cancel_event, status_entry)
 
             # Fire a final progress update to ensure the bar renders at 100%.
             _final_size = int(result.get("size") or 0)
             if _final_size > 0:
                 asyncio.create_task(_gd_progress(_final_size, _final_size))
 
-            await status_msg.edit_text("⬆️ **Upload complete. Finalising...**")
+            await _update_panel(force=True)
+            _raise_if_cancelled(cancel_event, status_entry)
             await set_public_permission(result["id"])
 
             size_bytes = int(result.get("size") or 0)
@@ -1277,13 +1331,12 @@ async def _run_upload(
                 success_lines.append(f"1. [{gd_name}]({gd_link})")
             else:
                 success_lines.append(f"1. `{gd_name}`")
-            await status_msg.delete()
+            _raise_if_cancelled(cancel_event, status_entry)
             await message.reply_text("\n".join(success_lines))
 
         else:
             # ── Telegram ──────────────────────────────────────────────────────
             tg_up_start: float = time.time()
-            tg_up_last_edit: float = 0.0
             tg_up_last_bytes: int = 0
             tg_up_last_tick: float = tg_up_start
 
@@ -1294,7 +1347,7 @@ async def _run_upload(
             status_entry["speed"] = 0.0
             status_entry["eta"] = 0.0
             status_entry["elapsed"] = 0.0
-            await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
+            await _update_panel(force=True)
 
             async def _tg_up_progress(current: int, total: int) -> None:
                 """Updates the status panel during a Telegram upload.
@@ -1306,12 +1359,10 @@ async def _run_upload(
                 Returns:
                     None
                 """
-                nonlocal tg_up_last_edit, tg_up_last_bytes, tg_up_last_tick
+                _raise_if_cancelled(cancel_event, status_entry)
+                nonlocal tg_up_last_bytes, tg_up_last_tick
 
                 now = time.time()
-                if now - tg_up_last_edit < _STATUS_EDIT_INTERVAL_SECONDS and current < total:
-                    return
-                tg_up_last_edit = now
 
                 tick_delta = now - tg_up_last_tick
                 tg_elapsed = now - tg_up_start
@@ -1333,7 +1384,7 @@ async def _run_upload(
                 status_entry["speed"] = speed
                 status_entry["eta"] = eta
                 status_entry["elapsed"] = tg_elapsed
-                await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
+                await _update_panel()
 
             safe_name = file_name.replace("/", "_")
             caption = f"📤 **{safe_name}**"
@@ -1368,6 +1419,7 @@ async def _run_upload(
             try:
                 while True:
                     try:
+                        _raise_if_cancelled(cancel_event, status_entry)
                         match media_type:
                             case "video":
                                 try:
@@ -1469,17 +1521,22 @@ async def _run_upload(
                         if _fw_up_attempts > _FLOODWAIT_MAX_RETRIES:
                             raise
                         _fw_up_secs: int = fw.value if isinstance(fw.value, int) else 0
-                        await status_msg.edit_text(
-                            f"⏳ **FloodWait — retrying in {_fw_up_secs}s"
-                            f" (attempt {_fw_up_attempts}/{_FLOODWAIT_MAX_RETRIES})…**"
+                        status_entry["status"] = "error"
+                        status_entry["error_msg"] = (
+                            f"FloodWait — retrying in {_fw_up_secs}s"
+                            f" ({_fw_up_attempts}/{_FLOODWAIT_MAX_RETRIES})"
                         )
+                        await _update_panel(force=True)
                         await asyncio.sleep(_fw_up_secs)
+                        _raise_if_cancelled(cancel_event, status_entry)
                         status_entry["status"] = "uploading"
-                        await status_msg.edit_text(build_panel_text([status_entry], _STATUS_HEADER))
+                        status_entry["error_msg"] = ""
+                        await _update_panel(force=True)
             finally:
                 if _tg_thumb is not None:
                     await cleanup_file(Path(_tg_thumb), logger)
 
+            _raise_if_cancelled(cancel_event, status_entry)
             elapsed_total = time.time() - tg_up_start
             tg_link = _tg_message_link(chat_id, _tg_up_sent.id) if _tg_up_sent else ""
             up_size = int(status_entry["total_bytes"])
@@ -1495,7 +1552,7 @@ async def _run_upload(
                 success_lines.append(f"1. [{safe_name}]({tg_link})")
             else:
                 success_lines.append(f"1. `{safe_name}`")
-            await status_msg.delete()
+            _raise_if_cancelled(cancel_event, status_entry)
             await message.reply_text("\n".join(success_lines))
 
     except asyncio.CancelledError:
@@ -1507,26 +1564,32 @@ async def _run_upload(
                 pass
         # Signal the Drive upload coroutine to abort after its current chunk.
         cancel_event.set()
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
         await message.reply_text("🚫 **Upload cancelled.**")
         # Do not re-raise — let the finally block run cleanly.
     except Exception as exc:
         logger.error("Unexpected upload error: %s", exc, exc_info=True)
-        await status_msg.edit_text(
-            f"❌ **Upload failed:** `{str(exc)[:300]}`",
-        )
+        status_entry["status"] = "error"
+        status_entry["error_msg"] = str(exc)[:100]
+        await _update_panel(force=True)
     finally:
         if temp_downloaded and file_path is not None:
             await cleanup_file(file_path, logger)
-        # Deregister from the active uploads registry.
-        chat_uploads = _active_uploads.get(chat_id)
-        if chat_uploads is not None:
-            chat_uploads.pop(upload_id, None)
-            if not chat_uploads:
-                _active_uploads.pop(chat_id, None)
+        # Deregister from active uploads and shared panel.
+        async with state.lock:
+            state.generic_tasks.pop(upload_id, None)
+            state.generic_entries.pop(upload_id, None)
+            if not state.entries and not state.generic_entries and state.status_message is not None:
+                try:
+                    await state.status_message.delete()
+                except Exception:
+                    pass
+                state.status_message = None
+            elif state.generic_entries or state.entries:
+                state.last_edit = 0.0
+                try:
+                    await refresh_status_message(client, chat_id, state)
+                except Exception:
+                    pass
 
 
 @command(

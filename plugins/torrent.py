@@ -11,10 +11,7 @@ from pyrogram import Client
 
 from core.handler import command
 from core.message import SafeMessage
-from plugins.download import (
-    _monitor_download,
-    _refresh_status_message,
-)
+from plugins.download import _monitor_download
 from utils.aria2_client import (
     DownloadEntry,
     add_magnet,
@@ -22,6 +19,7 @@ from utils.aria2_client import (
     get_chat_state,
     health_check,
     is_available,
+    refresh_status_message,
 )
 from utils.fileio import file_exists, remove_file
 from utils.ytdl_utils import validate_url
@@ -295,7 +293,7 @@ async def aria_command(client: Client, message: SafeMessage) -> None:
                 pass
             state.status_message = None
         state.last_edit = 0.0
-        await _refresh_status_message(
+        await refresh_status_message(
             client,
             chat_id,
             state,
