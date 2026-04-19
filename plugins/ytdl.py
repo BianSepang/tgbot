@@ -20,6 +20,7 @@ from core.message import SafeCallbackQuery, SafeMessage
 from utils import aria2_client as _aria2
 from utils.aria2_client import (
     GenericTaskEntry,
+    cleanup_file,
     cleanup_generic_status_entry,
     get_chat_state,
     refresh_chat_status_panel,
@@ -27,7 +28,6 @@ from utils.aria2_client import (
 )
 from utils.download_upload import (
     StatusEntry,
-    cleanup_file,
     format_duration,
     reset_transfer_status,
     update_transfer_status,

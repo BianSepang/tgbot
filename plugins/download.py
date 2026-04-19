@@ -17,6 +17,7 @@ from utils.aria2_client import (
     add_uri,
     bt_name_from_aria2,
     cleanup_download_status_entry,
+    cleanup_file,
     dirpath_from_aria2,
     filename_from_aria2,
     filepath_from_aria2,
@@ -29,7 +30,6 @@ from utils.aria2_client import (
     replace_status_panel,
     tell_status,
 )
-from utils.download_upload import cleanup_file
 from utils.fileio import file_exists
 from utils.ytdl_utils import validate_url
 

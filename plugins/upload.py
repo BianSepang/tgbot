@@ -24,6 +24,7 @@ from utils.aria2_client import (
     Aria2Status,
     GenericTaskEntry,
     add_uri,
+    cleanup_file,
     filename_from_aria2,
     filepath_from_aria2,
     get_chat_state,
@@ -34,11 +35,35 @@ from utils.aria2_client import (
     tell_status,
 )
 from utils.download_upload import (
+    MediaType,
     StatusEntry,
-    cleanup_file,
     format_duration,
     format_size,
     reset_transfer_status,
+)
+from utils.download_upload import (
+    detect_tg_media_type as _detect_tg_media_type,
+)
+from utils.download_upload import (
+    make_transfer_progress_callback as _make_transfer_progress_callback,
+)
+from utils.download_upload import (
+    media_file_name as _media_file_name,
+)
+from utils.download_upload import (
+    probe_telegram_upload_metadata as _probe_telegram_upload_metadata,
+)
+from utils.download_upload import (
+    raise_if_cancelled as _raise_if_cancelled,
+)
+from utils.download_upload import (
+    resolve_path_in_download_dir as _resolve_path_in_download_dir,
+)
+from utils.download_upload import (
+    send_telegram_media as _send_telegram_media,
+)
+from utils.download_upload import (
+    tg_message_link as _tg_message_link,
 )
 from utils.fileio import is_file
 from utils.gdrive_client import (
@@ -49,44 +74,17 @@ from utils.gdrive_client import (
     set_public_permission,
     upload_to_drive,
 )
-from utils.upload_helpers import (
-    MediaType,
-)
-from utils.upload_helpers import (
+from utils.gdrive_client import (
     build_gdlist_keyboard as _build_gdlist_keyboard,
 )
-from utils.upload_helpers import (
+from utils.gdrive_client import (
     build_gdlist_text as _build_gdlist_text,
 )
-from utils.upload_helpers import (
+from utils.path_utils import (
     collect_all_subdirs as _collect_all_subdirs,
 )
-from utils.upload_helpers import (
+from utils.path_utils import (
     collect_folder_files as _collect_folder_files,
-)
-from utils.upload_helpers import (
-    detect_tg_media_type as _detect_tg_media_type,
-)
-from utils.upload_helpers import (
-    make_transfer_progress_callback as _make_transfer_progress_callback,
-)
-from utils.upload_helpers import (
-    media_file_name as _media_file_name,
-)
-from utils.upload_helpers import (
-    probe_telegram_upload_metadata as _probe_telegram_upload_metadata,
-)
-from utils.upload_helpers import (
-    raise_if_cancelled as _raise_if_cancelled,
-)
-from utils.upload_helpers import (
-    resolve_path_in_download_dir as _resolve_path_in_download_dir,
-)
-from utils.upload_helpers import (
-    send_telegram_media as _send_telegram_media,
-)
-from utils.upload_helpers import (
-    tg_message_link as _tg_message_link,
 )
 from utils.ytdl_utils import validate_url
 
@@ -783,6 +781,11 @@ async def _run_upload(
 
         # Update with the resolved filename before uploading.
         status_entry["filename"] = file_name
+
+        # Narrow: all source branches above either set file_path or returned early.
+        if not isinstance(file_path, Path):
+            logger.error("file_path unresolved before upload — this should not happen")
+            return
 
         # ── Upload to destination ────────────────────────────────────────────
         if dest == "gd":

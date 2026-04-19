@@ -1,12 +1,20 @@
-"""Utilities for tracking progress and rendering unified status panels in chat."""
+"""Utilities for transfer progress, upload helpers, and shared status panels."""
 
-import logging
+import asyncio
 import math
+import mimetypes
 import time
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from utils.fileio import remove_file
+from pyrogram import Client
+from pyrogram.types import Message
+
+from core.config import DOWNLOAD_DIR_PATH
+from core.message import SafeMessage
+from utils.media_utils import ffprobe_metadata, process_thumbnail
+from utils.path_utils import resolve_user_path_within
 
 
 class StatusEntry(TypedDict):
@@ -41,6 +49,32 @@ class StatusEntry(TypedDict):
     error_msg: str
     bt_seeders: int
     bt_leechers: int
+
+
+_DOWNLOADS_DIR: Path = DOWNLOAD_DIR_PATH
+
+type MediaType = Literal["audio", "video", "document"]
+type UploadProgressCallback = Callable[[int, int], Coroutine[object, object, None]]
+
+
+class TelegramUploadMetadata(TypedDict):
+    """Telegram media metadata consumed by :func:`send_telegram_media`.
+
+    Attributes:
+        duration: Media duration in seconds; ``0`` when unknown.
+        width: Video width in pixels; ``0`` when not applicable.
+        height: Video height in pixels; ``0`` when not applicable.
+        performer: Audio performer tag, or ``None``.
+        track_title: Audio track title, or ``None``.
+        thumbnail_path: Absolute path to a prepared thumbnail file, or ``None``.
+    """
+
+    duration: int
+    width: int
+    height: int
+    performer: str | None
+    track_title: str | None
+    thumbnail_path: str | None
 
 
 def build_progress_bar(
@@ -204,6 +238,288 @@ def update_transfer_status(
     return float(current), now
 
 
+def raise_if_cancelled(cancel_event: asyncio.Event, status_entry: StatusEntry) -> None:
+    """Raises :exc:`asyncio.CancelledError` when *cancel_event* is set.
+
+    Also marks *status_entry* as ``"cancelled"`` before raising so the
+    status panel reflects the abort.
+
+    Args:
+        cancel_event: The shared cancellation event for the current operation.
+        status_entry: Mutable status entry to update on cancellation.
+
+    Raises:
+        asyncio.CancelledError: When ``cancel_event.is_set()`` is ``True``.
+    """
+    if cancel_event.is_set():
+        status_entry["status"] = "cancelled"
+        raise asyncio.CancelledError
+
+
+def resolve_path_in_download_dir(raw_path: str) -> Path | None:
+    """Resolves a user-supplied path, confining it to the download directory.
+
+    Args:
+        raw_path: User-supplied path string (absolute or relative).
+
+    Returns:
+        Resolved :class:`~pathlib.Path` inside the download directory, or
+        ``None`` when the path escapes it.
+    """
+    return resolve_user_path_within(_DOWNLOADS_DIR, raw_path)
+
+
+def tg_message_link(chat_id: int, message_id: int) -> str:
+    """Returns a ``t.me/c/`` deep-link for a message in a supergroup or channel.
+
+    Private chats and basic groups do not have accessible message links, so
+    an empty string is returned for non-supergroup chat IDs.
+
+    Args:
+        chat_id: Telegram chat identifier.
+        message_id: Telegram message identifier.
+
+    Returns:
+        A ``https://t.me/c/<peer>/<message_id>`` URL, or ``""`` when the chat
+        is not a supergroup or channel.
+    """
+    str_id = str(chat_id)
+    if str_id.startswith("-100"):
+        peer = str_id[4:]
+        return f"https://t.me/c/{peer}/{message_id}"
+    return ""
+
+
+def detect_tg_media_type(file_path: Path) -> MediaType:
+    """Guesses the best Telegram send method from the file's MIME type.
+
+    Returns ``"audio"`` for audio MIME types, ``"video"`` for video MIME
+    types, and ``"document"`` for everything else.
+
+    Args:
+        file_path: Local path to the file being classified.
+
+    Returns:
+        :data:`MediaType` literal: ``"audio"``, ``"video"``, or ``"document"``.
+    """
+    mime, _ = mimetypes.guess_type(str(file_path))
+    if mime:
+        if mime.startswith("audio/"):
+            return "audio"
+        if mime.startswith("video/"):
+            return "video"
+    return "document"
+
+
+def media_file_name(message: SafeMessage) -> str | None:
+    """Returns the best filename for a Telegram message's media attachment.
+
+    Checks common media types in priority order. Falls back to constructing
+    a name from ``file_id`` with an appropriate extension when no explicit
+    filename is available.
+
+    Args:
+        message: Telegram message potentially containing a media attachment.
+
+    Returns:
+        A filename string, or ``None`` when the message carries no
+        downloadable media.
+    """
+    if message.document is not None:
+        return message.document.file_name or message.document.file_id
+    if message.video is not None:
+        return message.video.file_name or f"{message.video.file_id}.mp4"
+    if message.audio is not None:
+        return message.audio.file_name or f"{message.audio.file_id}.mp3"
+    if message.animation is not None:
+        return message.animation.file_name or f"{message.animation.file_id}.mp4"
+    if message.voice is not None:
+        return f"{message.voice.file_id}.ogg"
+    if message.video_note is not None:
+        return f"{message.video_note.file_id}.mp4"
+    if message.photo is not None:
+        return f"{message.photo.file_id}.jpg"
+    return None
+
+
+def make_transfer_progress_callback(
+    *,
+    status_entry: StatusEntry,
+    cancel_event: asyncio.Event,
+    refresh: Callable[[], Coroutine[object, object, None]],
+    started_at: float,
+    status: str,
+) -> UploadProgressCallback:
+    """Returns an async progress callback that updates *status_entry* and refreshes the panel.
+
+    The returned callback is compatible with both Pyrogram's upload progress
+    API and the Google Drive resumable-upload progress callback.
+
+    Args:
+        status_entry: Live status entry to update on each progress tick.
+        cancel_event: Shared cancellation event.
+        refresh: Zero-argument async callable that triggers a panel refresh.
+        started_at: Unix timestamp recorded when the transfer phase began.
+        status: Transfer phase label stored in *status_entry*.
+
+    Returns:
+        An ``async (current: int, total: int) -> None`` callable.
+    """
+    progress_state: dict[str, float] = {"last_bytes": 0.0, "last_tick": started_at}
+
+    async def _cb(current: int, total: int) -> None:
+        raise_if_cancelled(cancel_event, status_entry)
+        new_bytes, new_tick = update_transfer_status(
+            status_entry,
+            current=current,
+            total=total,
+            started_at=started_at,
+            last_bytes=progress_state["last_bytes"],
+            last_tick=progress_state["last_tick"],
+            status=status,
+        )
+        progress_state["last_bytes"] = new_bytes
+        progress_state["last_tick"] = new_tick
+        asyncio.create_task(refresh())
+
+    return _cb
+
+
+async def probe_telegram_upload_metadata(
+    file_path: Path,
+    *,
+    display_name: str,
+    media_type: MediaType,
+) -> TelegramUploadMetadata:
+    """Probes a local file for Telegram upload metadata.
+
+    For ``"audio"`` and ``"video"`` media types, runs ``ffprobe`` to extract
+    duration and dimensions. For ``"video"``, also attempts to prepare a
+    thumbnail suitable for Telegram.
+
+    Args:
+        file_path: Absolute local path of the file to probe.
+        display_name: Human-readable name reserved for future enrichment.
+        media_type: Target media type that determines which metadata to collect.
+
+    Returns:
+        :class:`TelegramUploadMetadata` populated with the probed values, or
+        zeros / ``None`` when probing is not applicable or fails.
+    """
+    _ = display_name
+    if media_type in ("audio", "video"):
+        meta = await ffprobe_metadata(str(file_path))
+        thumbnail_path: str | None = None
+        if media_type == "video":
+            thumbnail_path = await process_thumbnail(str(file_path))
+        return TelegramUploadMetadata(
+            duration=meta["duration"] or 0,
+            width=meta["width"] or 0,
+            height=meta["height"] or 0,
+            performer=meta["performer"],
+            track_title=meta["title"],
+            thumbnail_path=thumbnail_path,
+        )
+    return TelegramUploadMetadata(
+        duration=0,
+        width=0,
+        height=0,
+        performer=None,
+        track_title=None,
+        thumbnail_path=None,
+    )
+
+
+async def send_telegram_media(
+    client: Client,
+    *,
+    chat_id: int,
+    file_path: Path,
+    file_name: str,
+    caption: str,
+    media_type: MediaType,
+    progress: UploadProgressCallback | None,
+    metadata: TelegramUploadMetadata,
+    fallback_to_document: bool = False,
+    reply_to_message_id: int | None = None,
+) -> Message | None:
+    """Sends a local file to Telegram choosing the most appropriate send method.
+
+    Selects ``send_audio``, ``send_video``, or ``send_document`` based on
+    *media_type*. When *fallback_to_document* is ``True`` and the preferred
+    method raises an exception, the file is re-sent as a document.
+
+    Args:
+        client: Active Pyrogram bot client.
+        chat_id: Destination chat identifier.
+        file_path: Absolute local path of the file to upload.
+        file_name: Filename exposed to the Telegram recipient.
+        caption: Markdown caption for the sent message.
+        media_type: Determines the Pyrogram send method to use.
+        progress: Async ``(current, total) -> None`` progress callback, or
+            ``None`` to skip progress reporting.
+        metadata: Pre-probed upload metadata.
+        fallback_to_document: When ``True``, re-attempt as a document on any
+            send failure.
+        reply_to_message_id: Optional message ID to reply to.
+
+    Returns:
+        The :class:`~pyrogram.types.Message` returned by Pyrogram, or ``None``.
+
+    Raises:
+        Exception: Any Pyrogram send error when *fallback_to_document* is
+            ``False`` or when the document fallback also fails.
+    """
+    thumbnail_path = metadata["thumbnail_path"]
+    path_str = str(file_path)
+
+    async def _send_document() -> Message | None:
+        return await client.send_document(
+            chat_id,
+            path_str,
+            caption=caption,
+            thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
+            file_name=file_name,
+            progress=progress,  # pyright: ignore[reportArgumentType]
+            reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
+        )
+
+    if media_type == "document":
+        return await _send_document()
+
+    try:
+        if media_type == "audio":
+            return await client.send_audio(
+                chat_id,
+                path_str,
+                caption=caption,
+                duration=metadata["duration"],
+                performer=metadata["performer"],  # pyright: ignore[reportArgumentType]
+                title=metadata["track_title"],  # pyright: ignore[reportArgumentType]
+                thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
+                file_name=file_name,
+                progress=progress,  # pyright: ignore[reportArgumentType]
+                reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
+            )
+        return await client.send_video(
+            chat_id,
+            path_str,
+            caption=caption,
+            duration=metadata["duration"],
+            width=metadata["width"],
+            height=metadata["height"],
+            thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
+            file_name=file_name,
+            supports_streaming=True,
+            progress=progress,  # pyright: ignore[reportArgumentType]
+            reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
+        )
+    except Exception:
+        if not fallback_to_document:
+            raise
+        return await _send_document()
+
+
 def build_panel_text(entries: list[StatusEntry]) -> str:
     """Renders a consolidated multi-entry status panel as Telegram Markdown.
 
@@ -292,35 +608,3 @@ def build_panel_text(entries: list[StatusEntry]) -> str:
                 blocks.append(f"{name_line}\n**ID :** `{short_id}` | {status}")
 
     return "\n\n".join(blocks)
-
-
-async def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:
-    """Removes a file and its aria2c sidecar from disk, logging the outcome.
-
-    Silently succeeds when either file does not exist.  The companion
-    ``<path>.aria2`` control file is removed after the primary file so that
-    orphaned control files are never left behind on cancellation or error.
-
-    Args:
-        path: Filesystem path to remove.
-        file_logger: Logger instance for status/warning messages.
-
-    Returns:
-        None
-    """
-    try:
-        await remove_file(path)
-        file_logger.info("Cleaned up file: %s", path)
-    except FileNotFoundError:
-        pass
-    except OSError as err:
-        file_logger.warning("Failed to cleanup %s: %s", path, err)
-
-    aria2_control = Path(path).with_suffix(Path(path).suffix + ".aria2")
-    try:
-        await remove_file(aria2_control)
-        file_logger.info("Cleaned up aria2 control file: %s", aria2_control)
-    except FileNotFoundError:
-        pass
-    except OSError as err:
-        file_logger.warning("Failed to cleanup %s: %s", aria2_control, err)

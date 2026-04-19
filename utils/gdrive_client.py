@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import TypedDict
 
 import aiohttp
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardButtonBuy, InlineKeyboardMarkup
 
+from utils.download_upload import format_size
 from utils.fileio import close_file, file_size, open_binary, read_text, seek_and_read
 
 _SCOPES: list[str] = [
@@ -124,6 +126,90 @@ class DriveListItem(TypedDict):
     mimeType: str
     size: str
     webViewLink: str
+
+
+_DRIVE_FOLDER_MIME: str = "application/vnd.google-apps.folder"
+
+
+def build_gdlist_text(
+    items: list[DriveListItem],
+    *,
+    page_num: int,
+    search: str | None,
+) -> str:
+    """Renders a Google Drive folder listing as Telegram Markdown text.
+
+    Args:
+        items: Drive items returned by :func:`list_drive_folder`.
+        page_num: Current 1-based page number shown in the header.
+        search: Active search term, or ``None`` for an unfiltered listing.
+
+    Returns:
+        Markdown-formatted listing suitable for ``message.edit_text``.
+    """
+    header = f"📂 **Page {page_num}**"
+    if search:
+        header += f' — Search: "{search}"'
+    lines: list[str] = [header, ""]
+    for index, item in enumerate(items, start=1):
+        name = item["name"]
+        link = item["webViewLink"]
+        is_folder = item["mimeType"] == _DRIVE_FOLDER_MIME
+        size_str = item["size"]
+        icon = "📁" if is_folder else "📄"
+        size_part = ""
+        if size_str and not is_folder:
+            try:
+                size_part = f" ({format_size(float(size_str))})"
+            except ValueError:
+                pass
+        entry = f"{icon} [{name}]({link}){size_part}" if link else f"{icon} `{name}`{size_part}"
+        lines.append(f"{index}. {entry}")
+    return "\n".join(lines)
+
+
+def build_gdlist_keyboard(
+    short_id: str,
+    next_page_token: str | None,
+    *,
+    has_prev: bool,
+    prev_token: str | None = None,
+) -> InlineKeyboardMarkup | None:
+    """Builds the Prev / Next inline keyboard for ``/gdlist`` pagination.
+
+    Callback data format: ``gdlist:{direction}:{short_id}:{page_token_or_empty}``.
+
+    Args:
+        short_id: 8-character hex session identifier.
+        next_page_token: Drive page token for the next page, or ``None`` when
+            the current page is the last one.
+        has_prev: Whether a previous page exists.
+        prev_token: Drive page token needed to fetch the previous page, or
+            ``None`` for the first page.
+
+    Returns:
+        :class:`~pyrogram.types.InlineKeyboardMarkup` when at least one
+        navigation button is needed, otherwise ``None``.
+    """
+    buttons: list[InlineKeyboardButton | InlineKeyboardButtonBuy] = []
+    if has_prev:
+        token_str = prev_token or ""
+        buttons.append(
+            InlineKeyboardButton(
+                "◀ Prev",
+                callback_data=f"gdlist:prev:{short_id}:{token_str}",
+            )
+        )
+    if next_page_token is not None:
+        buttons.append(
+            InlineKeyboardButton(
+                "Next ▶",
+                callback_data=f"gdlist:next:{short_id}:{next_page_token}",
+            )
+        )
+    if not buttons:
+        return None
+    return InlineKeyboardMarkup([list(buttons)])
 
 
 def _require_string_field(data: dict[str, object], field_name: str, label: str) -> str:

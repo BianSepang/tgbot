@@ -10,6 +10,7 @@ import urllib.parse
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal, TypedDict, cast
 
 import aiohttp
@@ -18,7 +19,7 @@ from pyrogram import Client
 from core.config import DOWNLOAD_DIR, STATUS_MESSAGE_EDIT_INTERVAL_SECONDS
 from core.message import SafeMessage
 from utils.download_upload import StatusEntry, build_panel_text
-from utils.fileio import file_exists, read_bytes
+from utils.fileio import file_exists, read_bytes, remove_file
 
 logger = logging.getLogger(__name__)
 
@@ -725,6 +726,38 @@ async def dirpath_from_aria2(status: Aria2Status) -> str | None:
 
     # Single-file: delegate to filepath_from_aria2.
     return await filepath_from_aria2(status)
+
+
+async def cleanup_file(path: str | Path, file_logger: logging.Logger) -> None:
+    """Removes a file and its aria2c sidecar from disk, logging the outcome.
+
+    Silently succeeds when either file does not exist. The companion
+    ``<path>.aria2`` control file is removed after the primary file so that
+    orphaned control files are never left behind on cancellation or error.
+
+    Args:
+        path: Filesystem path to remove.
+        file_logger: Logger instance for status/warning messages.
+
+    Returns:
+        None
+    """
+    try:
+        await remove_file(path)
+        file_logger.info("Cleaned up file: %s", path)
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        file_logger.warning("Failed to cleanup %s: %s", path, err)
+
+    aria2_control = Path(path).with_suffix(Path(path).suffix + ".aria2")
+    try:
+        await remove_file(aria2_control)
+        file_logger.info("Cleaned up aria2 control file: %s", aria2_control)
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        file_logger.warning("Failed to cleanup %s: %s", aria2_control, err)
 
 
 @dataclass
