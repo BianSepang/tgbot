@@ -299,9 +299,18 @@ async def _execute_download(
     dl_info: DownloadResult | None = None
     download_future: asyncio.Task[DownloadResult] | None = None
     _dl_start: float = time.time()
+
+    # Prefer a human-readable title over the raw yt-dlp format selector.
+    _info_raw = ytdl_state[short_id].get("info")
+    _initial_name = "ytdl download"
+    if isinstance(_info_raw, dict):
+        _raw_title = _info_raw.get("title")
+        if isinstance(_raw_title, str) and _raw_title:
+            _initial_name = _raw_title
+
     status_entry: StatusEntry = {
         "id": short_id,
-        "filename": format_id,
+        "filename": _initial_name,
         "status": "downloading",
         "progress_pct": 0.0,
         "current_bytes": 0.0,
@@ -399,6 +408,11 @@ async def _execute_download(
         thumbnail_path = dl_info.get("thumbnail_path")
         if not file_path:
             raise OSError("Download completed without a valid file path")
+
+        # Update the panel name to the actual final display filename now that
+        # the title and output extension are both known.
+        _final_title = dl_info["title"].replace("/", "_").replace("\\", "_")
+        status_entry["filename"] = f"{_final_title}.{dl_info['ext']}"
 
         reset_transfer_status(status_entry, status="uploading")
         await refresh_chat_status_panel(client, chat_id, state, force=True)
