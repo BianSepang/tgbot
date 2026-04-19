@@ -125,6 +125,7 @@ class BotConfig(TypedDict, total=False):
     api_hash: str
     bot_token: str
     admins: list[int]
+    approved_ids: list[int]
     upload_mode: str
     download_dir: str
     status_message_edit_interval: int | float
@@ -154,6 +155,7 @@ API_ID: int | None = BOT_CONFIG_TYPED.get("api_id")
 API_HASH: str | None = BOT_CONFIG_TYPED.get("api_hash")
 BOT_TOKEN: str | None = BOT_CONFIG_TYPED.get("bot_token")
 ADMIN_IDS: list[int] = list(BOT_CONFIG_TYPED.get("admins", []))
+APPROVED_IDS: list[int] = list(BOT_CONFIG_TYPED.get("approved_ids", []))
 UPLOAD_MODE: str = BOT_CONFIG_TYPED.get("upload_mode", "document")
 _raw_download_dir = BOT_CONFIG_TYPED.get("download_dir") or BOT_CONFIG_TYPED.get("DOWNLOAD_DIR")
 DOWNLOAD_DIR_PATH: Path = _resolve_config_path(_raw_download_dir or "downloads")

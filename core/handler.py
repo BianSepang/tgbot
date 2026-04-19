@@ -15,7 +15,7 @@ from pyrogram.filters import Filter
 from pyrogram.handlers import CallbackQueryHandler, MessageHandler
 from pyrogram.types import CallbackQuery, Message
 
-from core.filters import enabled_filter
+from core.filters import base_access_filter, enabled_filter
 from core.message import SafeCallbackQuery, SafeMessage
 from utils.help_registry import register_command
 
@@ -105,7 +105,7 @@ def command(
         cmd_filter: Filter = (
             filters.command(name) if not aliases else filters.command([name, *aliases])  # pyright: ignore[reportArgumentType]
         )
-        composed: Filter = cmd_filter & enabled_filter(name, plugin)
+        composed: Filter = cmd_filter & enabled_filter(name, plugin) & base_access_filter
         if extra_filters is not None:
             composed = composed & extra_filters
 
@@ -138,7 +138,7 @@ def on_callback_query(
     def decorator(
         func: Callable[[Client, SafeCallbackQuery], Awaitable[None]],
     ) -> Callable[[Client, SafeCallbackQuery], Awaitable[None]]:
-        composed: Filter = filters.regex(pattern)
+        composed: Filter = filters.regex(pattern) & base_access_filter
         if extra_filters is not None:
             composed = composed & extra_filters
 

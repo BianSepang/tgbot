@@ -20,6 +20,13 @@ bot_token = "0000000000:your-bot-token-here"
 # /restart and /shutdown. Defaults to an empty list (no admins).
 admins = [123456789]
 
+# [OPTIONAL] Telegram IDs (user or chat) that are allowed to use non-admin
+# bot commands. When this list is empty, only admin users can interact with
+# the bot (default-private mode). Chat IDs may be used to permit all members
+# of a specific group to use non-admin commands inside that chat.
+# Approved IDs never gain access to admin-only commands.
+# approved_ids = [987654321, -1001234567890]
+
 # [OPTIONAL] Controls how downloaded files are sent back to the user.
 #   "document" — always send as a raw file attachment (default)
 #   "smart"    — auto-detect media type (photo, video, audio, etc.)

@@ -77,6 +77,10 @@ The bot reads `config.toml` at startup and exits immediately if required values 
 - `api_hash`: Telegram API hash from `https://my.telegram.org`
 - `bot_token`: Bot token from `@BotFather`
 - `admins`: Telegram user IDs allowed to use admin-only commands
+- `approved_ids`: optional list of Telegram IDs (user or chat) permitted to use non-admin commands.
+  When omitted or empty the bot operates in **default-private mode** — only admin users can interact
+  with it. A group chat ID may be included to allow all members of that chat to use non-admin
+  commands inside that chat. Approved IDs never gain access to admin-only commands.
 - `upload_mode`: `"document"` or `"smart"`
 - `download_dir`: directory used for downloads and temporary upload staging
   The config loader also accepts `DOWNLOAD_DIR` as an alias.

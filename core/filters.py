@@ -4,7 +4,42 @@ from pyrogram import filters
 from pyrogram.filters import Filter
 from pyrogram.types import CallbackQuery, Message
 
-from core.config import ADMIN_IDS
+from core.config import ADMIN_IDS, APPROVED_IDS
+
+
+async def _base_access_filter_func(_, __, update: Message | CallbackQuery) -> bool:
+    """Enforces the default-private access policy.
+
+    Allows an update when at least one of the following is true:
+
+    - The sender's user ID is in ``ADMIN_IDS``.
+    - The sender's user ID is in ``APPROVED_IDS``.
+    - The chat ID of the message or callback query is in ``APPROVED_IDS``.
+
+    Unauthorized updates are silently ignored (returns ``False``).
+
+    Args:
+        _: Internal client instance provided by Pyrogram.
+        __: Internal update object provided by Pyrogram.
+        update: Incoming message or callback query to validate.
+
+    Returns:
+        True when the sender or chat is permitted, otherwise False.
+    """
+    user_id: int | None = update.from_user.id if update.from_user else None
+    if user_id is not None and (user_id in ADMIN_IDS or user_id in APPROVED_IDS):
+        return True
+
+    chat_id: int | None
+    if isinstance(update, Message):
+        chat_id = update.chat.id if update.chat else None
+    else:
+        chat_id = update.message.chat.id if update.message and update.message.chat else None
+
+    return chat_id is not None and chat_id in APPROVED_IDS
+
+
+base_access_filter = filters.create(_base_access_filter_func)
 
 
 # Custom admin filter
