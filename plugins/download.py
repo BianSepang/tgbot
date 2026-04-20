@@ -36,6 +36,7 @@ from utils.ytdl_utils import validate_url
 logger = logging.getLogger(__name__)
 
 STATUS_POLL_INTERVAL_SECONDS: float = 3.0
+_STALL_TIMEOUT_SECONDS: float = 1800.0  # 30 minutes
 
 
 async def _monitor_download(
@@ -64,6 +65,8 @@ async def _monitor_download(
     _download_succeeded: bool = False
     _entry_user_id: int = 0
     _entry_url: str = ""
+    _last_progress_time: float = time.time()
+    _prev_completed: int = 0
 
     try:
         while True:
@@ -115,6 +118,11 @@ async def _monitor_download(
                 speed = int(status.get("downloadSpeed", 0))
                 pct = (completed * 100.0 / total) if total > 0 else 0.0
 
+                # Track progress for stall detection.
+                if completed > _prev_completed:
+                    _last_progress_time = time.time()
+                    _prev_completed = completed
+
                 entry["progress_pct"] = pct
                 entry["speed"] = float(speed)
                 entry["total_bytes"] = float(total)
@@ -141,6 +149,37 @@ async def _monitor_download(
                         entry["status"] = "cancelled"
 
                 await refresh_status_message(client, chat_id, state)
+
+            # Stall detection — cancel if no bytes have been downloaded for
+            # _STALL_TIMEOUT_SECONDS.  This catches dead magnets with zero
+            # seeders and stuck torrents alike.
+            if (
+                aria2_status in {"active", "waiting", "paused"}
+                and time.time() - _last_progress_time > _STALL_TIMEOUT_SECONDS
+            ):
+                timeout_mins = int(_STALL_TIMEOUT_SECONDS // 60)
+                logger.warning(
+                    "[%s] stall timeout — no progress for %d minutes, "
+                    "cancelling. url=%s user_id=%d chat_id=%d",
+                    gid,
+                    timeout_mins,
+                    _entry_url,
+                    _entry_user_id,
+                    chat_id,
+                )
+                async with state.lock:
+                    entry = state.entries.get(gid)
+                    if entry is not None:
+                        entry["status"] = "error"
+                        entry["error_msg"] = (
+                            f"Download stalled — no progress for {timeout_mins} minutes"
+                        )
+                    await refresh_status_message(client, chat_id, state)
+                try:
+                    await remove_download(gid)
+                except Exception:
+                    pass
+                break
 
             # Terminal states — break out of the poll loop.
             # Exception: when aria2 reports "complete" for a magnet metadata-fetch
@@ -180,6 +219,9 @@ async def _monitor_download(
                         state.last_edit = 0.0
                         await refresh_status_message(client, chat_id, state)
                     gid = new_gid
+                    # Reset stall timer — the new GID starts fresh.
+                    _last_progress_time = time.time()
+                    _prev_completed = 0
                     await asyncio.sleep(STATUS_POLL_INTERVAL_SECONDS)
                     continue
                 break

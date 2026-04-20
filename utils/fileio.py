@@ -9,6 +9,7 @@ No third-party dependencies are required — only the Python standard library.
 
 import asyncio
 import os
+import shutil
 from pathlib import Path
 from typing import IO, BinaryIO
 
@@ -212,3 +213,67 @@ async def close_file(fh: IO[bytes] | IO[str]) -> None:
         None
     """
     await asyncio.to_thread(fh.close)
+
+
+async def is_dir(path: str | Path) -> bool:
+    """Returns ``True`` when *path* is an existing directory.
+
+    Args:
+        path: Filesystem path to test.
+
+    Returns:
+        ``True`` if the path exists and is a directory, ``False`` otherwise.
+    """
+    return await asyncio.to_thread(os.path.isdir, path)
+
+
+async def list_dir(path: str | Path) -> list[str]:
+    """Returns the names of entries in a directory.
+
+    Args:
+        path: Filesystem path to the directory to list.
+
+    Returns:
+        A list of entry names (files and sub-directories) in the directory.
+
+    Raises:
+        FileNotFoundError: When the directory does not exist.
+        OSError: On other filesystem errors.
+    """
+    return await asyncio.to_thread(os.listdir, path)
+
+
+async def remove_dir(path: str | Path) -> None:
+    """Recursively removes a directory tree without blocking the event loop.
+
+    Args:
+        path: Path to the directory to remove.
+
+    Returns:
+        None
+
+    Raises:
+        FileNotFoundError: When the directory does not exist.
+        OSError: On other filesystem errors.
+    """
+    await asyncio.to_thread(shutil.rmtree, path)
+
+
+async def unlink(path: str | Path) -> None:
+    """Removes a file or symbolic link without blocking the event loop.
+
+    Unlike :func:`remove_file`, this wraps ``os.unlink`` directly and is
+    intended for cases where the caller already handles ``FileNotFoundError``
+    or other exceptions.
+
+    Args:
+        path: Path to the file or symlink to remove.
+
+    Returns:
+        None
+
+    Raises:
+        FileNotFoundError: When the path does not exist.
+        OSError: On other filesystem errors.
+    """
+    await asyncio.to_thread(os.unlink, path)

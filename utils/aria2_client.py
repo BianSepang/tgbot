@@ -19,7 +19,15 @@ from pyrogram import Client
 from core.config import DOWNLOAD_DIR, STATUS_MESSAGE_EDIT_INTERVAL_SECONDS
 from core.message import SafeMessage
 from utils.download_upload import StatusEntry, build_panel_text
-from utils.fileio import file_exists, read_bytes, remove_file
+from utils.fileio import (
+    file_exists,
+    is_dir,
+    list_dir,
+    read_bytes,
+    remove_dir,
+    remove_file,
+    unlink,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,15 +156,133 @@ async def start_daemon() -> None:
     ARIA2_AVAILABLE = False
 
 
+def _extract_partial_paths(
+    download_entries: list[dict[str, object]],
+) -> tuple[set[str], set[str]]:
+    """Extracts file and directory paths of in-progress downloads for cleanup.
+
+    Inspects the ``files`` array from aria2c RPC responses to determine which
+    files and directories were created by active or waiting downloads.
+    Multi-file torrents (more than one file entry) are detected and their
+    top-level directory — the immediate child of ``DOWNLOAD_DIR`` — is marked
+    for recursive removal.
+
+    Args:
+        download_entries: Raw response dicts from ``aria2.tellActive`` or
+            ``aria2.tellWaiting``.
+
+    Returns:
+        A tuple of ``(file_paths, dir_paths)`` where *file_paths* are
+        individual files to remove and *dir_paths* are directories to
+        remove recursively.
+    """
+    files_to_delete: set[str] = set()
+    dirs_to_delete: set[str] = set()
+    download_dir_resolved = Path(DOWNLOAD_DIR).resolve()
+
+    for entry in download_entries:
+        files_raw = entry.get("files")
+        if not isinstance(files_raw, list) or not files_raw:
+            continue
+
+        paths: list[str] = []
+        for f in files_raw:
+            if isinstance(f, dict):
+                path = f.get("path")
+                if isinstance(path, str) and path:
+                    paths.append(path)
+
+        if not paths:
+            continue
+
+        if len(paths) > 1:
+            # Multi-file torrent: find the torrent root directory.
+            first_resolved = Path(paths[0]).resolve()
+            try:
+                rel = first_resolved.relative_to(download_dir_resolved)
+            except ValueError:
+                continue
+            if len(rel.parts) > 1:
+                torrent_root = str(download_dir_resolved / rel.parts[0])
+                dirs_to_delete.add(torrent_root)
+            else:
+                # All files directly in DOWNLOAD_DIR (unusual); delete individually.
+                files_to_delete.update(paths)
+        else:
+            files_to_delete.add(paths[0])
+
+    return files_to_delete, dirs_to_delete
+
+
+async def _cleanup_partial_downloads(
+    file_paths: set[str],
+    dir_paths: set[str],
+) -> int:
+    """Removes partial download files and directories from disk.
+
+    Files that do not exist are silently skipped.  Each deletion is
+    individually guarded so that a failure on one path does not prevent
+    cleanup of the remaining paths.  The companion ``.aria2`` control file
+    is also removed for every individual file.
+
+    Args:
+        file_paths: Absolute paths of individual files to remove.
+        dir_paths: Absolute paths of directories to remove recursively.
+
+    Returns:
+        The total number of files and directories successfully removed.
+    """
+    count = 0
+    download_dir_resolved = Path(DOWNLOAD_DIR).resolve()
+
+    for fpath in file_paths:
+        try:
+            resolved = Path(fpath).resolve()
+            if not resolved.is_relative_to(download_dir_resolved):
+                logger.warning("Skipping cleanup outside download dir: %s", fpath)
+                continue
+            if await file_exists(fpath):
+                await remove_file(fpath)
+                count += 1
+                logger.info("Cleaned up partial download: %s", fpath)
+            aria2_sidecar = fpath + ".aria2"
+            if await file_exists(aria2_sidecar):
+                await remove_file(aria2_sidecar)
+                count += 1
+        except OSError as exc:
+            logger.warning("Failed to clean up %s: %s", fpath, exc)
+
+    for dpath in dir_paths:
+        try:
+            resolved = Path(dpath).resolve()
+            if not resolved.is_relative_to(download_dir_resolved):
+                logger.warning("Skipping cleanup outside download dir: %s", dpath)
+                continue
+            if resolved == download_dir_resolved:
+                logger.warning("Refusing to delete download directory itself: %s", dpath)
+                continue
+            if await is_dir(dpath):
+                await remove_dir(dpath)
+                count += 1
+                logger.info("Cleaned up partial torrent directory: %s", dpath)
+        except OSError as exc:
+            logger.warning("Failed to clean up directory %s: %s", dpath, exc)
+
+    return count
+
+
 async def stop_daemon() -> None:
     """Terminates the aria2c subprocess if it is running.
 
-    Before killing the subprocess, performs three cleanup steps:
+    Before killing the subprocess, performs four cleanup steps:
 
-    1. Force-removes all active and waiting downloads via RPC.
-    2. Purges completed / errored / removed results from aria2's memory.
+    1. Collects file paths of all in-progress downloads via RPC.
+    2. Force-removes all active and waiting downloads via RPC and purges
+       completed / errored / removed results from aria2's memory.
     3. Deletes orphaned ``.aria2`` control files from the configured
        download directory.
+    4. Removes partially downloaded files and torrent directories that
+       were still in progress when the daemon was stopped.
 
     Each step is individually guarded so that errors in one step do not
     prevent the remaining steps or the final process termination.
@@ -165,6 +291,9 @@ async def stop_daemon() -> None:
         None
     """
     global _process, _session, ARIA2_AVAILABLE
+
+    partial_files: set[str] = set()
+    partial_dirs: set[str] = set()
 
     # ------------------------------------------------------------------
     # 1. RPC cleanup: cancel all active + waiting downloads, purge results
@@ -195,6 +324,9 @@ async def stop_daemon() -> None:
                         await _json_rpc("aria2.tellActive", [], rpc_timeout=3.0),
                     )
                     gids.extend(str(entry["gid"]) for entry in active_raw if entry.get("gid"))
+                    _pf, _pd = _extract_partial_paths(active_raw)
+                    partial_files.update(_pf)
+                    partial_dirs.update(_pd)
                 except (Aria2RPCError, TimeoutError, aiohttp.ClientError) as exc:
                     _handle_cleanup_rpc_error("fetch active downloads", exc)
 
@@ -205,6 +337,9 @@ async def stop_daemon() -> None:
                         await _json_rpc("aria2.tellWaiting", [0, 1000], rpc_timeout=3.0),
                     )
                     gids.extend(str(entry["gid"]) for entry in waiting_raw if entry.get("gid"))
+                    _pf, _pd = _extract_partial_paths(waiting_raw)
+                    partial_files.update(_pf)
+                    partial_dirs.update(_pd)
                 except (Aria2RPCError, TimeoutError, aiohttp.ClientError) as exc:
                     _handle_cleanup_rpc_error("fetch waiting downloads", exc)
 
@@ -234,30 +369,33 @@ async def stop_daemon() -> None:
     # ------------------------------------------------------------------
     # 2. Delete orphaned .aria2 control files from the configured download dir
     # ------------------------------------------------------------------
-    downloads_dir = DOWNLOAD_DIR
+    try:
+        dir_entries = await list_dir(DOWNLOAD_DIR)
+    except OSError:
+        dir_entries = []
 
-    def _delete_aria2_files() -> int:
-        count = 0
-        try:
-            entries = os.listdir(downloads_dir)
-        except OSError:
-            return count
-        for name in entries:
-            if name.endswith(".aria2"):
-                path = os.path.join(downloads_dir, name)
-                try:
-                    os.unlink(path)
-                    count += 1
-                except OSError as exc:
-                    logger.warning("Could not delete .aria2 file %s: %s", path, exc)
-        return count
-
-    deleted = await asyncio.to_thread(_delete_aria2_files)
+    deleted = 0
+    for name in dir_entries:
+        if name.endswith(".aria2"):
+            ctrl_path = os.path.join(DOWNLOAD_DIR, name)
+            try:
+                await unlink(ctrl_path)
+                deleted += 1
+            except OSError as exc:
+                logger.warning("Could not delete .aria2 file %s: %s", ctrl_path, exc)
     if deleted:
         logger.info("Deleted %d orphaned .aria2 control file(s).", deleted)
 
     # ------------------------------------------------------------------
-    # 3. Close aiohttp session and terminate the subprocess
+    # 3. Remove partial download files / torrent directories
+    # ------------------------------------------------------------------
+    if partial_files or partial_dirs:
+        cleaned = await _cleanup_partial_downloads(partial_files, partial_dirs)
+        if cleaned:
+            logger.info("Cleaned up %d partial download(s) on shutdown.", cleaned)
+
+    # ------------------------------------------------------------------
+    # 4. Close aiohttp session and terminate the subprocess
     # ------------------------------------------------------------------
     if _session is not None:
         await _session.close()
@@ -720,7 +858,7 @@ async def dirpath_from_aria2(status: Aria2Status) -> str | None:
         if not isinstance(raw_path, str) or not raw_path:
             return None
         dir_path = os.path.dirname(raw_path)
-        if dir_path and await asyncio.to_thread(os.path.isdir, dir_path):
+        if dir_path and await is_dir(dir_path):
             return dir_path
         return None
 

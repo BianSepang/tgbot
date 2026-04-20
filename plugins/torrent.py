@@ -61,8 +61,9 @@ def _is_torrent_url(url: str) -> bool:
 async def _download_torrent_file(url: str) -> str:
     """Downloads a remote ``.torrent`` file to a temporary path.
 
-    Uses ``aiohttp`` for a fully non-blocking download.  The response body
-    is limited to ``_TORRENT_MAX_SIZE`` bytes to prevent abuse.
+    Uses ``aiohttp`` for a fully non-blocking download.  A bounded read of
+    ``_TORRENT_MAX_SIZE + 1`` bytes caps memory usage regardless of how much
+    data the remote server attempts to send.
 
     Args:
         url: HTTP/HTTPS URL pointing to a ``.torrent`` file.
@@ -76,7 +77,7 @@ async def _download_torrent_file(url: str) -> str:
     """
     async with aiohttp.ClientSession() as session, session.get(url) as resp:
         resp.raise_for_status()
-        data = await resp.read()
+        data = await resp.content.read(_TORRENT_MAX_SIZE + 1)
         if not data:
             raise ValueError("Empty response when downloading .torrent file")
         if len(data) > _TORRENT_MAX_SIZE:
@@ -130,32 +131,76 @@ async def aria_command(client: Client, message: SafeMessage) -> None:
     chat_id = message.chat.id
     user_id = message.from_user.id
 
-    # --- Determine input type ---
+    # --- Phase 1: Detect input type (no I/O) ---
+    # Determine which input branch applies before performing any health check
+    # or network I/O.  Early-return paths (invalid input, usage messages) exit
+    # here without touching the aria2c daemon.
+    input_kind: str = ""  # "replied_doc" | "attached_doc" | "magnet" | "torrent_url"
+    replied = message.reply_to_message
+    replied_doc = replied.document if replied is not None else None
+    replied_doc_name = replied_doc.file_name if replied_doc is not None else ""
+
+    if (
+        replied is not None
+        and replied_doc is not None
+        and replied_doc_name.lower().endswith(".torrent")
+    ):
+        input_kind = "replied_doc"
+    elif message.document is not None:
+        doc_name = message.document.file_name or ""
+        if not doc_name.lower().endswith(".torrent"):
+            await message.reply_text(
+                "❌ **Invalid attachment.** Only `.torrent` files are supported."
+            )
+            return
+        input_kind = "attached_doc"
+    elif len(message.command) >= 2:
+        arg = message.command[1]
+        if _is_magnet(arg):
+            input_kind = "magnet"
+        elif _is_torrent_url(arg):
+            input_kind = "torrent_url"
+        else:
+            await message.reply_text(
+                "❌ **Invalid input.** Expected a magnet link or `.torrent` URL.\n\n"
+                "**Usage:** `/aria <magnet-link|torrent-url>`\n\n"
+                "**Examples:**\n"
+                "• `/aria magnet:?xt=urn:btih:...`\n"
+                "• `/aria https://example.com/file.torrent`\n"
+                "• Send a `.torrent` file with `/aria` as the caption\n\n"
+                "Use /upload to send the downloaded file to Telegram or Google Drive."
+            )
+            return
+    else:
+        await message.reply_text(
+            "**Usage:** `/aria <magnet-link|torrent-url>`\n\n"
+            "**Examples:**\n"
+            "• `/aria magnet:?xt=urn:btih:...`\n"
+            "• `/aria https://example.com/file.torrent`\n"
+            "• Send a `.torrent` file with `/aria` as the caption\n\n"
+            "Use /upload to send the downloaded file to Telegram or Google Drive."
+        )
+        return
+
+    # --- Phase 2: Single health check gate ---
+    if not await health_check():
+        await message.reply_text(
+            "❌ **aria2c daemon is unresponsive and could not be restarted.**"
+            " Please try again later."
+        )
+        return
+
+    # --- Phase 3: Process the validated input ---
     gid: str | None = None
     initial_name: str = "Fetching metadata…"
     source_url: str = ""
     tmp_torrent: str | None = None
 
     try:
-        # Case 0: User replied to a message containing a .torrent document.
-        replied = message.reply_to_message
-        replied_doc = replied.document if replied is not None else None
-        replied_doc_name = replied_doc.file_name if replied_doc is not None else ""
-        if (
-            replied is not None
-            and replied_doc is not None
-            and replied_doc_name.lower().endswith(".torrent")
-        ):
-            if not await health_check():
-                await message.reply_text(
-                    "❌ **aria2c daemon is unresponsive and could not be restarted.**"
-                    " Please try again later."
-                )
-                return
-
+        if input_kind == "replied_doc":
             fd, tmp_torrent = await asyncio.to_thread(tempfile.mkstemp, suffix=".torrent")
             await asyncio.to_thread(os.close, fd)
-            downloaded_path = await replied.download(file_name=tmp_torrent)
+            downloaded_path = await replied.download(file_name=tmp_torrent)  # type: ignore[union-attr]
             if not downloaded_path or not await file_exists(downloaded_path):
                 await message.reply_text("❌ Failed to download the replied `.torrent` file.")
                 return
@@ -164,22 +209,8 @@ async def aria_command(client: Client, message: SafeMessage) -> None:
             initial_name = os.path.splitext(replied_doc_name)[0] or "Fetching metadata…"
             source_url = f"attachment:{replied_doc_name}"
 
-        # Case 1: Document attachment with /aria as caption.
-        elif message.document is not None:
-            doc_name = message.document.file_name or ""
-            if not doc_name.lower().endswith(".torrent"):
-                await message.reply_text(
-                    "❌ **Invalid attachment.** Only `.torrent` files are supported."
-                )
-                return
-
-            if not await health_check():
-                await message.reply_text(
-                    "❌ **aria2c daemon is unresponsive and could not be restarted.**"
-                    " Please try again later."
-                )
-                return
-
+        elif input_kind == "attached_doc":
+            doc_name = message.document.file_name or ""  # type: ignore[union-attr]
             fd, tmp_torrent = await asyncio.to_thread(tempfile.mkstemp, suffix=".torrent")
             await asyncio.to_thread(os.close, fd)
             downloaded_path = await message.download(file_name=tmp_torrent)
@@ -191,63 +222,24 @@ async def aria_command(client: Client, message: SafeMessage) -> None:
             initial_name = os.path.splitext(doc_name)[0] or "Fetching metadata…"
             source_url = f"attachment:{doc_name}"
 
-        # Case 2: Command argument (magnet link or torrent URL).
-        elif len(message.command) >= 2:
+        elif input_kind == "magnet":
             arg = message.command[1]
+            gid = await add_magnet(arg)
+            source_url = arg
 
-            if _is_magnet(arg):
-                if not await health_check():
-                    await message.reply_text(
-                        "❌ **aria2c daemon is unresponsive and could not be restarted.**"
-                        " Please try again later."
-                    )
-                    return
-
-                gid = await add_magnet(arg)
-                source_url = arg
-
-            elif _is_torrent_url(arg):
-                if not await health_check():
-                    await message.reply_text(
-                        "❌ **aria2c daemon is unresponsive and could not be restarted.**"
-                        " Please try again later."
-                    )
-                    return
-
-                try:
-                    tmp_torrent = await _download_torrent_file(arg)
-                except (aiohttp.ClientError, ValueError) as exc:
-                    await message.reply_text(f"❌ **Failed to download .torrent file:**\n`{exc}`")
-                    return
-
-                gid = await add_torrent(tmp_torrent)
-                parsed = urllib.parse.urlparse(arg)
-                basename = os.path.basename(parsed.path)
-                initial_name = os.path.splitext(basename)[0] if basename else "Fetching metadata…"
-                source_url = arg
-
-            else:
-                await message.reply_text(
-                    "❌ **Invalid input.** Expected a magnet link or `.torrent` URL.\n\n"
-                    "**Usage:** `/aria <magnet-link|torrent-url>`\n\n"
-                    "**Examples:**\n"
-                    "• `/aria magnet:?xt=urn:btih:...`\n"
-                    "• `/aria https://example.com/file.torrent`\n"
-                    "• Send a `.torrent` file with `/aria` as the caption\n\n"
-                    "Use /upload to send the downloaded file to Telegram or Google Drive."
-                )
+        elif input_kind == "torrent_url":
+            arg = message.command[1]
+            try:
+                tmp_torrent = await _download_torrent_file(arg)
+            except (aiohttp.ClientError, ValueError) as exc:
+                await message.reply_text(f"❌ **Failed to download .torrent file:**\n`{exc}`")
                 return
 
-        else:
-            await message.reply_text(
-                "**Usage:** `/aria <magnet-link|torrent-url>`\n\n"
-                "**Examples:**\n"
-                "• `/aria magnet:?xt=urn:btih:...`\n"
-                "• `/aria https://example.com/file.torrent`\n"
-                "• Send a `.torrent` file with `/aria` as the caption\n\n"
-                "Use /upload to send the downloaded file to Telegram or Google Drive."
-            )
-            return
+            gid = await add_torrent(tmp_torrent)
+            parsed = urllib.parse.urlparse(arg)
+            basename = os.path.basename(parsed.path)
+            initial_name = os.path.splitext(basename)[0] if basename else "Fetching metadata…"
+            source_url = arg
 
     except Exception as exc:
         logger.error("Failed to add torrent/magnet: %s", exc, exc_info=True)
