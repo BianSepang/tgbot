@@ -305,9 +305,10 @@ async def aria_command(client: Client, message: SafeMessage) -> None:
         _monitor_download(client, chat_id, gid),
     )
     logger.info(
-        "Torrent queued: gid=%s source=%s user=%d chat=%d",
+        "command=torrent queued gid=%s source=%s user_id=%d chat_id=%d msg_id=%d",
         gid,
-        source_url[:80],
+        source_url,
         user_id,
         chat_id,
+        message.id,
     )

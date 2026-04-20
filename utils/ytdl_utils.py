@@ -1269,7 +1269,6 @@ async def monitor_download_progress(
     Returns:
         The completed ``DownloadResult``.
     """
-    last_terminal_update = 0.0
     await refresh()
     logger.info("[%s] phase=downloading", short_id)
 
@@ -1303,18 +1302,8 @@ async def monitor_download_progress(
                 status_entry["progress_pct"] = (downloaded * 100.0 / total) if total > 0 else 0.0
                 status_entry["elapsed"] = time.time() - start_time
 
-            now = time.time()
             if drained:
                 await refresh()
-
-            if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
-                logger.info(
-                    "[%s] phase=downloading progress=%.1f%% downloaded=%.2fMB",
-                    short_id,
-                    status_entry["progress_pct"],
-                    status_entry["current_bytes"] / (1024 * 1024),
-                )
-                last_terminal_update = now
 
             await asyncio.sleep(0.2)
 
@@ -1351,7 +1340,6 @@ async def monitor_aria2_downloads(
     Raises:
         RuntimeError: When any aria2c download reports an error or removal.
     """
-    last_terminal_update = 0.0
     await refresh()
 
     while True:
@@ -1397,18 +1385,8 @@ async def monitor_aria2_downloads(
         )
         status_entry["elapsed"] = time.time() - start_time
 
-        now = time.time()
         if not all_done:
             await refresh()
-
-        if now - last_terminal_update >= STATUS_UPDATE_INTERVAL_SECONDS:
-            logger.info(
-                "[%s] aria2c progress=%.1f%% speed=%.2f MB/s",
-                short_id,
-                status_entry["progress_pct"],
-                total_speed / (1024 * 1024),
-            )
-            last_terminal_update = now
 
         if all_done:
             status_entry["current_bytes"] = total_bytes

@@ -511,6 +511,29 @@ async def upload_command(client: Client, message: SafeMessage) -> None:
     chat_id = message.chat.id
     upload_id = uuid.uuid4().hex[:8]
     cancel_event = asyncio.Event()
+
+    # Structured invocation log for operator visibility.
+    _src_text = " ".join(filtered_args).strip()
+    if reply is not None:
+        _source_kind = "reply"
+    elif _src_text.lower().startswith(("http://", "https://")):
+        _source_kind = "url"
+    elif reply is None and not _src_text:
+        _source_kind = "unknown"
+    else:
+        _source_kind = "local"
+    logger.info(
+        "command=upload queued upload_id=%s dest=%s source_kind=%s"
+        " source=%s user_id=%d chat_id=%d msg_id=%d",
+        upload_id,
+        dest,
+        _source_kind,
+        _src_text or "(reply)",
+        message.from_user.id if message.from_user else 0,
+        chat_id,
+        message.id,
+    )
+
     initial_entry: StatusEntry = {
         "id": upload_id,
         "filename": "preparing…",
@@ -739,6 +762,12 @@ async def _run_upload(
                     file_path = Path(aria2_dl_path)
                     file_name = file_path.name
                     temp_downloaded = True
+                    logger.info(
+                        "command=upload url_download_complete upload_id=%s gid=%s path=%s",
+                        upload_id,
+                        gid,
+                        aria2_dl_path,
+                    )
 
                 except Exception as url_exc:
                     if gid is not None:
@@ -821,6 +850,14 @@ async def _run_upload(
             size_bytes = int(result.get("size") or 0)
             gd_link = result.get("webViewLink", "") or ""
             gd_name = result.get("name") or file_name
+            logger.info(
+                "command=upload gd_complete upload_id=%s file_id=%s link=%s filename=%s chat_id=%d",
+                upload_id,
+                result.get("id", ""),
+                gd_link,
+                gd_name,
+                chat_id,
+            )
             elapsed_total = time.time() - gd_start
             success_lines = [
                 "✅ **Uploaded to Google Drive!**",
@@ -904,6 +941,16 @@ async def _run_upload(
             elapsed_total = time.time() - tg_up_start
             tg_link = _tg_message_link(chat_id, _tg_up_sent.id) if _tg_up_sent else ""
             up_size = int(status_entry["total_bytes"])
+            logger.info(
+                "command=upload tg_complete upload_id=%s msg_id=%d link=%s"
+                " filename=%s size=%d chat_id=%d",
+                upload_id,
+                _tg_up_sent.id if _tg_up_sent else 0,
+                tg_link,
+                safe_name,
+                up_size,
+                chat_id,
+            )
             success_lines = [
                 "✅ **Uploaded to Telegram!**",
                 "",
@@ -920,6 +967,12 @@ async def _run_upload(
             await message.reply_text("\n".join(success_lines))
 
     except asyncio.CancelledError:
+        logger.info(
+            "command=upload cancelled upload_id=%s dest=%s chat_id=%d",
+            upload_id,
+            dest,
+            chat_id,
+        )
         # Best-effort cleanup for URL downloads still in progress.
         if gid is not None:
             try:

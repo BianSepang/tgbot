@@ -120,6 +120,14 @@ async def ytdl_command(client: Client, message: SafeMessage) -> None:
             "user_id": message.from_user.id,
             "command_message_id": message.id,
         }
+        logger.info(
+            "command=ytdl url short_id=%s url=%s user_id=%d chat_id=%d msg_id=%d",
+            short_id,
+            input_text,
+            message.from_user.id,
+            message.chat.id,
+            message.id,
+        )
 
         keyboard = InlineKeyboardMarkup(
             [
@@ -160,6 +168,16 @@ async def ytdl_command(client: Client, message: SafeMessage) -> None:
                 "timestamp": time.time(),
                 "user_id": message.from_user.id if message.from_user else 0,
             }
+            logger.info(
+                "command=ytdl search short_id=%s query=%r results=%d"
+                " user_id=%d chat_id=%d msg_id=%d",
+                short_id,
+                input_text,
+                len(entries),
+                message.from_user.id if message.from_user else 0,
+                message.chat.id,
+                message.id,
+            )
 
             buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
             for i, entry in enumerate(entries):
@@ -345,7 +363,13 @@ async def _execute_download(
     async def _refresh() -> None:
         await refresh_chat_status_panel(client, chat_id, state)
 
-    logger.info("[%s] phase=resolving-metadata", short_id)
+    logger.info(
+        "[%s] phase=resolving-metadata url=%s user_id=%s chat_id=%d",
+        short_id,
+        url,
+        owner_id if isinstance(owner_id, int) else "unknown",
+        chat_id,
+    )
 
     try:
         _use_ytdlp = not _aria2.is_available()
@@ -416,7 +440,7 @@ async def _execute_download(
 
         reset_transfer_status(status_entry, status="uploading")
         await refresh_chat_status_panel(client, chat_id, state, force=True)
-        logger.info("[%s] phase=uploading path=%s", short_id, file_path)
+        logger.info("[%s] phase=uploading path=%s chat_id=%d", short_id, file_path, chat_id)
 
         _up_start: float = time.time()
         _up_last_state: list[float] = [0.0, _up_start]
@@ -475,7 +499,13 @@ async def _execute_download(
         status_entry["status"] = "complete"
         status_entry["progress_pct"] = 100.0
         await _refresh()
-        logger.info("[%s] phase=completed", short_id)
+        logger.info(
+            "[%s] phase=completed url=%s user_id=%s chat_id=%d",
+            short_id,
+            url,
+            owner_id if isinstance(owner_id, int) else "unknown",
+            chat_id,
+        )
 
     except asyncio.CancelledError:
         cancel_event.set()
@@ -492,7 +522,15 @@ async def _execute_download(
         except Exception:
             pass
     except (DownloadError, OSError, RuntimeError, ValueError) as err:
-        logger.error("ytdl error: %s", err, exc_info=True)
+        logger.error(
+            "command=ytdl error short_id=%s url=%s user_id=%s chat_id=%d error=%s",
+            short_id,
+            url,
+            owner_id if isinstance(owner_id, int) else "unknown",
+            chat_id,
+            err,
+            exc_info=True,
+        )
         status_entry["status"] = "error"
         status_entry["error_msg"] = str(err)[:150]
         try:
@@ -781,6 +819,13 @@ async def handle_ytsearch_selection(client: Client, query: SafeCallbackQuery) ->
         "user_id": query.from_user.id if query.from_user else 0,
         "command_message_id": _origin_id,
     }
+    logger.info(
+        "command=ytdl search_result_selected short_id=%s url=%s user_id=%d chat_id=%d",
+        ytdl_short_id,
+        video_url,
+        query.from_user.id if query.from_user else 0,
+        query.message.chat.id,
+    )
 
     keyboard = InlineKeyboardMarkup(
         [

@@ -62,6 +62,8 @@ async def _monitor_download(
     file_path: str | None = None
     aria2_status: str = ""
     _download_succeeded: bool = False
+    _entry_user_id: int = 0
+    _entry_url: str = ""
 
     try:
         while True:
@@ -78,6 +80,11 @@ async def _monitor_download(
                 entry = state.entries.get(gid)
                 if entry is None:
                     return  # Removed externally (e.g. /cancel).
+
+                # Capture identity context on first poll for use in terminal logs.
+                if not _entry_url:
+                    _entry_user_id = entry["user_id"]
+                    _entry_url = entry["url"]
 
                 # Update filename once aria2c allocates the file.
                 # Prefer the BT torrent name over the generic filename.
@@ -209,6 +216,14 @@ async def _monitor_download(
                     completion_text = f"✅ **Downloaded:** `{rel_path}/` — {file_count} file(s)"
                 else:
                     completion_text = f"✅ **Downloaded:** `{rel_path}`"
+                logger.info(
+                    "command=download complete gid=%s path=%s url=%s user_id=%d chat_id=%d",
+                    gid,
+                    rel_path,
+                    _entry_url,
+                    _entry_user_id,
+                    chat_id,
+                )
                 try:
                     await client.send_message(
                         chat_id,
@@ -229,6 +244,13 @@ async def _monitor_download(
                     await refresh_status_message(client, chat_id, state)
 
     except asyncio.CancelledError:
+        logger.info(
+            "command=download cancelled gid=%s url=%s user_id=%d chat_id=%d",
+            gid,
+            _entry_url,
+            _entry_user_id,
+            chat_id,
+        )
         async with state.lock:
             if gid in state.entries:
                 state.entries[gid]["status"] = "cancelled"
@@ -240,7 +262,15 @@ async def _monitor_download(
                 pass
 
     except Exception as exc:
-        logger.error("[%s] monitor error: %s", gid, exc, exc_info=True)
+        logger.error(
+            "command=download error gid=%s url=%s user_id=%d chat_id=%d error=%s",
+            gid,
+            _entry_url,
+            _entry_user_id,
+            chat_id,
+            exc,
+            exc_info=True,
+        )
         async with state.lock:
             if gid in state.entries:
                 state.entries[gid]["status"] = "error"
@@ -374,11 +404,13 @@ async def download_command(client: Client, message: SafeMessage) -> None:
     # Spawn a per-GID monitoring task and store the handle for cancellation.
     state.tasks[gid] = asyncio.create_task(_monitor_download(client, chat_id, gid))
     logger.info(
-        "Download queued: gid=%s url=%s user=%d chat=%d",
+        "command=download queued gid=%s url=%s user_id=%d chat_id=%d msg_id=%d filename=%s",
         gid,
         url,
         user_id,
         chat_id,
+        message.id,
+        initial_name,
     )
 
 
@@ -504,6 +536,12 @@ async def cancel_command(client: Client, message: SafeMessage) -> None:
 
         # Reply immediately — user sees confirmation without waiting for cleanup.
         await message.reply_text(f"🚫 Download `{full_gid_dl[:8]}` cancelled.")
+        logger.info(
+            "command=cancel gid=%s user_id=%d chat_id=%d kind=download",
+            full_gid_dl,
+            user_id,
+            chat_id,
+        )
 
         # Fire-and-forget task teardown so the monitor's finally block still runs.
         dl_task = state.tasks.get(full_gid_dl)
@@ -530,6 +568,13 @@ async def cancel_command(client: Client, message: SafeMessage) -> None:
         generic_task.cancel()
         asyncio.create_task(_reap_task(generic_task))
         kind_label = "Upload" if generic_match_kind == "upload" else "YTDL"
+        logger.info(
+            "command=cancel id=%s user_id=%d chat_id=%d kind=%s",
+            generic_match_id,
+            user_id,
+            chat_id,
+            generic_match_kind,
+        )
         await message.reply_text(f"🚫 {kind_label} `{generic_match_id}` cancelled.")
         return
 
@@ -599,6 +644,14 @@ async def _cancel_all(
         await message.reply_text("❌ No active operations could be cancelled.")
         return
 
+    logger.info(
+        "command=cancel_all user_id=%d chat_id=%d is_admin=%s downloads=%d generic=%d",
+        user_id,
+        chat_id,
+        is_admin,
+        len(cancelled_gids),
+        cancelled_generic,
+    )
     await message.reply_text(f"🚫 Cancelled {total_cancelled} operation(s).")
 
     # Fire-and-forget task teardown for GIDs with a live monitor task.
