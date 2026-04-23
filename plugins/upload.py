@@ -406,6 +406,7 @@ async def _upload_folder(
             current_entry["progress_pct"] = 100.0
             success_count += 1
             success_items.append((rel, _item_link))
+            await cleanup_file(file_abs, logger)
             # No panel refresh for complete — the finally cleanup removes the entry.
 
         except asyncio.CancelledError:
@@ -465,6 +466,7 @@ async def _upload_folder(
     ),
     plugin="upload",
     usage="[-gd|-tg] [reply to file | <path in download_dir> | <folder in download_dir> | <https://url>]",
+    aliases=["up"],
     extra_filters=admin_filter,
 )
 async def upload_command(client: Client, message: SafeMessage) -> None:
@@ -602,6 +604,8 @@ async def _run_upload(
     file_path: Path | None = None
     file_name: str = ""
     temp_downloaded: bool = False
+    cleanup_local_source_after_success: bool = False
+    upload_succeeded: bool = False
     gid: str | None = None
     op_start: float = time.time()
 
@@ -806,6 +810,7 @@ async def _run_upload(
 
                 file_path = requested
                 file_name = requested.name
+                cleanup_local_source_after_success = True
 
         # Update with the resolved filename before uploading.
         status_entry["filename"] = file_name
@@ -872,6 +877,7 @@ async def _run_upload(
                 success_lines.append(f"1. `{gd_name}`")
             _raise_if_cancelled(cancel_event, status_entry)
             await message.reply_text("\n".join(success_lines))
+            upload_succeeded = True
 
         else:
             # ── Telegram ──────────────────────────────────────────────────────
@@ -964,6 +970,7 @@ async def _run_upload(
                 success_lines.append(f"1. `{safe_name}`")
             _raise_if_cancelled(cancel_event, status_entry)
             await message.reply_text("\n".join(success_lines))
+            upload_succeeded = True
 
     except asyncio.CancelledError:
         logger.info(
@@ -988,7 +995,9 @@ async def _run_upload(
         status_entry["error_msg"] = str(exc)[:100]
         await _update_panel(force=True)
     finally:
-        if temp_downloaded and file_path is not None:
+        if file_path is not None and (
+            temp_downloaded or (upload_succeeded and cleanup_local_source_after_success)
+        ):
             await cleanup_file(file_path, logger)
         # Deregister from active uploads and shared panel.
         async with state.lock:
