@@ -194,8 +194,10 @@ async def _upload_folder(
     )
 
     # Register this entry in the shared panel so it appears alongside downloads.
+    # Force an immediate render on first show so the rate limiter does not delay it.
     async with state.lock:
         state.generic_entries[upload_id] = current_entry
+        state.last_edit = 0.0
 
     success_count = 0
     success_items: list[tuple[str, str]] = []  # (rel_path, link)
@@ -219,7 +221,7 @@ async def _upload_folder(
         async with state.lock:
             if force and state.status_message is None:
                 state.last_edit = 0.0
-            await refresh_status_message(client, chat_id, state)
+            await refresh_status_message(client, chat_id, state, reply_to_message_id=message.id)
 
     # ── Google Drive setup ───────────────────────────────────────────────────
     # Maps relative directory path → Drive folder ID.
@@ -403,8 +405,7 @@ async def _upload_folder(
             current_entry["progress_pct"] = 100.0
             success_count += 1
             success_items.append((rel, _item_link))
-            if file_idx == total_files - 1:
-                await _refresh_panel(file_idx, force=True)
+            # No panel refresh for complete — the finally cleanup removes the entry.
 
         except asyncio.CancelledError:
             raise
@@ -549,16 +550,6 @@ async def upload_command(client: Client, message: SafeMessage) -> None:
         "bt_leechers": 0,
     }
     state = get_chat_state(chat_id)
-    async with state.lock:
-        state.generic_entries[upload_id] = initial_entry
-        if state.status_message is not None:
-            try:
-                await state.status_message.delete()
-            except Exception:
-                pass
-            state.status_message = None
-        state.last_edit = 0.0
-        await refresh_status_message(client, chat_id, state, reply_to_message_id=message.id)
     task: asyncio.Task[None] = asyncio.create_task(
         _run_upload(client, message, upload_id, initial_entry, cancel_event, dest, filtered_args)
     )
@@ -616,6 +607,9 @@ async def _run_upload(
     async def _update_panel(*, force: bool = False) -> None:
         """Refreshes the shared per-chat status panel.
 
+        Lazily registers the status entry on the first call so the panel is
+        only created once the operation has a real filename to display.
+
         Args:
             force: When ``True``, bypasses the shared edit rate limit.
 
@@ -623,9 +617,13 @@ async def _run_upload(
             None
         """
         async with state.lock:
-            if force and state.status_message is None:
+            if upload_id not in state.generic_entries:
+                # First real update — register the entry and force immediate render.
+                state.generic_entries[upload_id] = status_entry
                 state.last_edit = 0.0
-            await refresh_status_message(client, chat_id, state)
+            elif force and state.status_message is None:
+                state.last_edit = 0.0
+            await refresh_status_message(client, chat_id, state, reply_to_message_id=message.id)
 
     async def _refresh_forced() -> None:
         await _update_panel(force=True)

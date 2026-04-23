@@ -27,7 +27,6 @@ from utils.aria2_client import (
     refresh_chat_status_panel,
     refresh_status_message,
     remove_download,
-    replace_status_panel,
     tell_status,
 )
 from utils.fileio import file_exists
@@ -67,6 +66,8 @@ async def _monitor_download(
     _entry_url: str = ""
     _last_progress_time: float = time.time()
     _prev_completed: int = 0
+    _panel_shown: bool = False
+    _cmd_msg_id_for_panel: int | None = None
 
     try:
         while True:
@@ -88,6 +89,7 @@ async def _monitor_download(
                 if not _entry_url:
                     _entry_user_id = entry["user_id"]
                     _entry_url = entry["url"]
+                    _cmd_msg_id_for_panel = entry["command_message_id"]
 
                 # Update filename once aria2c allocates the file.
                 # Prefer the BT torrent name over the generic filename.
@@ -100,6 +102,11 @@ async def _monitor_download(
 
                 if display_name:
                     entry["filename"] = display_name
+                    # Reveal the panel on the first poll where a real name is known.
+                    if not _panel_shown:
+                        entry["panel_ready"] = True
+                        _panel_shown = True
+                        state.last_edit = 0.0  # Force immediate panel creation.
 
                 # Populate BT peer counts only for BT downloads.
                 # aria2 reports `connections` for all download types (HTTP included),
@@ -136,7 +143,8 @@ async def _monitor_download(
                     case "paused":
                         entry["status"] = "downloading"
                     case "complete" | "seeding":
-                        entry["status"] = "complete"
+                        # Don't render "Complete" in the panel — the dedicated
+                        # completion reply message covers this state.
                         entry["progress_pct"] = 100.0
                     case "error":
                         err_msg = (
@@ -145,10 +153,16 @@ async def _monitor_download(
                         )
                         entry["status"] = "error"
                         entry["error_msg"] = err_msg
+                        entry["panel_ready"] = True  # Always show errors.
                     case "removed":
                         entry["status"] = "cancelled"
 
-                await refresh_status_message(client, chat_id, state)
+                # Only refresh the panel when the entry is visible and the
+                # operation has not silently completed (cleanup handles that).
+                if entry["panel_ready"] and aria2_status not in {"complete", "seeding"}:
+                    await refresh_status_message(
+                        client, chat_id, state, reply_to_message_id=_cmd_msg_id_for_panel
+                    )
 
             # Stall detection — cancel if no bytes have been downloaded for
             # _STALL_TIMEOUT_SECONDS.  This catches dead magnets with zero
@@ -174,7 +188,10 @@ async def _monitor_download(
                         entry["error_msg"] = (
                             f"Download stalled — no progress for {timeout_mins} minutes"
                         )
-                    await refresh_status_message(client, chat_id, state)
+                        entry["panel_ready"] = True  # Ensure stall error is visible.
+                    await refresh_status_message(
+                        client, chat_id, state, reply_to_message_id=_cmd_msg_id_for_panel
+                    )
                 try:
                     await remove_download(gid)
                 except Exception:
@@ -213,15 +230,17 @@ async def _monitor_download(
                         entry["bt_seeders"] = 0
                         entry["bt_leechers"] = 0
                         entry["error_msg"] = ""
+                        entry["panel_ready"] = False  # Re-hide until real name resolves.
                         state.entries[new_gid] = entry
                         if task_handle is not None:
                             state.tasks[new_gid] = task_handle
                         state.last_edit = 0.0
                         await refresh_status_message(client, chat_id, state)
                     gid = new_gid
-                    # Reset stall timer — the new GID starts fresh.
+                    # Reset stall timer and panel flag — the new GID starts fresh.
                     _last_progress_time = time.time()
                     _prev_completed = 0
+                    _panel_shown = False
                     await asyncio.sleep(STATUS_POLL_INTERVAL_SECONDS)
                     continue
                 break
@@ -245,8 +264,6 @@ async def _monitor_download(
                 _cmd_msg_id: int | None = None
 
                 async with state.lock:
-                    state.last_edit = 0.0  # Force immediate final render.
-                    await refresh_status_message(client, chat_id, state)
                     _cmd_entry = state.entries.get(gid)
                     if _cmd_entry is not None:
                         _cmd_msg_id = _cmd_entry["command_message_id"]
@@ -282,8 +299,11 @@ async def _monitor_download(
                     if gid in state.entries:
                         state.entries[gid]["status"] = "error"
                         state.entries[gid]["error_msg"] = "File not found after download"
+                        state.entries[gid]["panel_ready"] = True  # Show the error.
                     state.last_edit = 0.0
-                    await refresh_status_message(client, chat_id, state)
+                    await refresh_status_message(
+                        client, chat_id, state, reply_to_message_id=_cmd_msg_id_for_panel
+                    )
 
     except asyncio.CancelledError:
         logger.info(
@@ -296,7 +316,9 @@ async def _monitor_download(
         async with state.lock:
             if gid in state.entries:
                 state.entries[gid]["status"] = "cancelled"
-            await refresh_status_message(client, chat_id, state)
+            await refresh_status_message(
+                client, chat_id, state, reply_to_message_id=_cmd_msg_id_for_panel
+            )
         if not _download_succeeded:
             try:
                 await remove_download(gid)
@@ -317,7 +339,10 @@ async def _monitor_download(
             if gid in state.entries:
                 state.entries[gid]["status"] = "error"
                 state.entries[gid]["error_msg"] = str(exc)[:100]
-            await refresh_status_message(client, chat_id, state)
+                state.entries[gid]["panel_ready"] = True  # Ensure unexpected errors are visible.
+            await refresh_status_message(
+                client, chat_id, state, reply_to_message_id=_cmd_msg_id_for_panel
+            )
 
     finally:
         # Preserve successfully downloaded files so the user can /upload them.
@@ -337,8 +362,6 @@ async def _monitor_download(
             chat_id,
             state,
             entry_id=gid,
-            final_text="✅ All downloads finished.",
-            final_delete_delay=5.0,
         )
 
 
@@ -431,17 +454,12 @@ async def download_command(client: Client, message: SafeMessage) -> None:
         "downloaded_bytes": 0.0,
         "bt_seeders": 0,
         "bt_leechers": 0,
+        "panel_ready": False,
     }
 
     state = get_chat_state(chat_id)
     async with state.lock:
         state.entries[gid] = entry
-    await replace_status_panel(
-        client,
-        chat_id,
-        state,
-        reply_to_message_id=message.id,
-    )
 
     # Spawn a per-GID monitoring task and store the handle for cancellation.
     state.tasks[gid] = asyncio.create_task(_monitor_download(client, chat_id, gid))

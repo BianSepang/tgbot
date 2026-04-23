@@ -273,6 +273,7 @@ async def aria_command(client: Client, message: SafeMessage) -> None:
         "downloaded_bytes": 0.0,
         "bt_seeders": 0,
         "bt_leechers": 0,
+        "panel_ready": False,
     }
 
     state = get_chat_state(chat_id)

@@ -758,6 +758,7 @@ class DownloadEntry(TypedDict):
     downloaded_bytes: float
     bt_seeders: int
     bt_leechers: int
+    panel_ready: bool
 
 
 def filename_from_aria2(status: Aria2Status) -> str:
@@ -999,13 +1000,25 @@ async def refresh_status_message(
     Returns:
         None
     """
+    # Only render entries that are ready to be shown (name resolved).
+    entries: list[StatusEntry] = [
+        _entry_to_status(e) for e in state.entries.values() if e["panel_ready"]
+    ] + list(state.generic_entries.values())
+
+    if not entries:
+        # Nothing ready to display — delete the panel if it exists, then bail.
+        if state.status_message is not None:
+            try:
+                await state.status_message.delete()
+            except Exception:
+                pass
+            state.status_message = None
+        return
+
     now = time.time()
     if now - state.last_edit < _STATUS_EDIT_INTERVAL:
         return
 
-    entries: list[StatusEntry] = [_entry_to_status(e) for e in state.entries.values()] + list(
-        state.generic_entries.values()
-    )
     text = build_panel_text(entries)
 
     if state.status_message is not None:
@@ -1134,8 +1147,6 @@ async def cleanup_download_status_entry(
     state: ChatDownloadState,
     *,
     entry_id: str,
-    final_text: str | None = None,
-    final_delete_delay: float | None = None,
 ) -> None:
     """Removes a download entry and updates or retires the shared panel.
 
@@ -1144,8 +1155,6 @@ async def cleanup_download_status_entry(
         chat_id: Target chat identifier.
         state: Per-chat download/task state.
         entry_id: Download entry and task key to remove.
-        final_text: Optional text shown before deleting the final panel.
-        final_delete_delay: Optional delay before deleting the final panel.
 
     Returns:
         None
@@ -1168,10 +1177,6 @@ async def cleanup_download_status_entry(
         return
 
     try:
-        if final_text is not None:
-            await final_message.edit_text(final_text)
-        if final_delete_delay is not None:
-            await asyncio.sleep(final_delete_delay)
         await final_message.delete()
     except (ConnectionError, asyncio.CancelledError):
         pass
