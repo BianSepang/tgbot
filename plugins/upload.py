@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from pathlib import Path
@@ -1157,26 +1158,76 @@ async def gdlist_page_callback(client: Client, query: SafeCallbackQuery) -> None
     await query.answer()
 
 
+# Regex patterns for supported Google Drive share-link formats.
+# Group 1 always captures the Drive item ID.
+_GDRIVE_LINK_PATTERNS: list[re.Pattern[str]] = [
+    # https://drive.google.com/file/d/<id>/view  (and similar suffixes)
+    re.compile(r"drive\.google\.com/file/d/([A-Za-z0-9_-]+)"),
+    # https://drive.google.com/open?id=<id>
+    re.compile(r"drive\.google\.com/open\?(?:[^&]*&)*id=([A-Za-z0-9_-]+)"),
+    # https://drive.google.com/drive/folders/<id>
+    re.compile(r"drive\.google\.com/drive/folders/([A-Za-z0-9_-]+)"),
+    # https://drive.google.com/drive/folders?id=<id>
+    re.compile(r"drive\.google\.com/drive/folders\?(?:[^&]*&)*id=([A-Za-z0-9_-]+)"),
+]
+
+
+def _extract_gdrive_id(raw: str) -> tuple[str, str | None]:
+    """Normalizes a raw argument into a Drive item ID.
+
+    If ``raw`` does not reference ``drive.google.com`` it is treated as a
+    plain item ID and returned unchanged.  Otherwise the supported share-link
+    patterns are tried in order and the extracted ID is returned.  When the
+    input looks like a Drive URL but matches no known pattern the second
+    element of the returned tuple carries a user-facing error string.
+
+    Args:
+        raw: The raw text argument supplied by the user.
+
+    Returns:
+        A ``(item_id_or_empty, error_or_None)`` tuple.  When the error
+        element is not ``None`` the caller should surface it and abort.
+    """
+    if "drive.google.com" not in raw:
+        return raw, None
+
+    for pattern in _GDRIVE_LINK_PATTERNS:
+        m = pattern.search(raw)
+        if m:
+            return m.group(1), None
+
+    return "", (
+        "❌ **Unsupported Drive link format.**\n"
+        "Accepted formats:\n"
+        "• `drive.google.com/file/d/<id>/view`\n"
+        "• `drive.google.com/open?id=<id>`\n"
+        "• `drive.google.com/drive/folders/<id>`\n"
+        "• `drive.google.com/drive/folders?id=<id>`"
+    )
+
+
 @command(
     "gddel",
     category="Media",
-    description="Delete a file or folder from Google Drive by its file ID.",
+    description="Delete a file or folder from Google Drive by its file ID or share link.",
     plugin="upload",
-    usage="<fileId>",
+    usage="<fileId | driveLink>",
     aliases=["gdd"],
     extra_filters=admin_filter,
 )
 async def gddel_command(client: Client, message: SafeMessage) -> None:
-    """Permanently deletes a Google Drive file or folder by its file ID.
+    """Permanently deletes a Google Drive file or folder.
 
-    Validates configuration and the supplied file ID, fetches the file's
-    name and size for the confirmation reply, then issues a Drive API
-    delete request.  No confirmation step is shown — deletion is immediate.
+    Accepts either a raw Drive item ID or a standard Google Drive share link
+    (file or folder).  Validates configuration, normalizes the argument to a
+    plain item ID, fetches the file's name and size for the confirmation
+    reply, then issues a Drive API delete request.  No confirmation step is
+    shown — deletion is immediate.
 
     Args:
         client: Active bot client (unused; required by handler signature).
-        message: Incoming command message containing the Drive file ID as
-            the first (and only expected) argument.
+        message: Incoming command message whose first argument is a Drive
+            item ID or a supported Google Drive share link.
 
     Returns:
         None
@@ -1192,11 +1243,17 @@ async def gddel_command(client: Client, message: SafeMessage) -> None:
         )
         return
 
-    file_id: str | None = " ".join(message.args).strip() or None
-    if file_id is None:
+    raw_arg: str = " ".join(message.args).strip()
+    if not raw_arg:
         await message.reply_text(
-            "**Usage:** `/gddel <fileId>`\nProvide the Google Drive file ID to delete."
+            "**Usage:** `/gddel <fileId | driveLink>`\n"
+            "Provide a Google Drive file ID or a share link to delete."
         )
+        return
+
+    file_id, link_error = _extract_gdrive_id(raw_arg)
+    if link_error is not None:
+        await message.reply_text(link_error)
         return
 
     try:
