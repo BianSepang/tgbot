@@ -41,6 +41,7 @@ ARIA2_AVAILABLE: bool = False
 """Set to ``True`` after the aria2c daemon starts successfully."""
 
 _JSONRPC_URL: str = "http://localhost:6800/jsonrpc"
+_TRACKER_LIST_URL: str = "https://ngosang.github.io/trackerslist/trackers_all_http.txt"
 _process: asyncio.subprocess.Process | None = None
 _session: aiohttp.ClientSession | None = None
 
@@ -90,6 +91,34 @@ def is_available() -> bool:
 # ---------------------------------------------------------------------------
 
 
+async def _fetch_tracker_list() -> str | None:
+    """Fetches an HTTP BitTorrent tracker list and returns a comma-separated URI string.
+
+    Connects to the ngosang tracker list, parses non-empty lines, and joins
+    them with commas in the format expected by aria2c's ``--bt-tracker`` option.
+    Failures are non-fatal: a warning is logged and ``None`` is returned so
+    the daemon starts without extra trackers.
+
+    Returns:
+        Comma-separated tracker URI string, or ``None`` when the fetch fails
+        or the list is empty.
+    """
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with asyncio.timeout(10.0):
+                async with session.get(_TRACKER_LIST_URL) as resp:
+                    resp.raise_for_status()
+                    text = await resp.text()
+        trackers = [line.strip() for line in text.splitlines() if line.strip()]
+        if not trackers:
+            return None
+        logger.info("Fetched %d BitTorrent trackers for aria2c.", len(trackers))
+        return ",".join(trackers)
+    except Exception as exc:
+        logger.warning("Could not fetch BitTorrent tracker list (best-effort): %s", exc)
+        return None
+
+
 async def start_daemon() -> None:
     """Starts the aria2c RPC daemon if the binary is available.
 
@@ -111,26 +140,56 @@ async def start_daemon() -> None:
         ARIA2_AVAILABLE = False
         return
 
+    tracker_list = await _fetch_tracker_list()
+
+    cmd: list[str] = [
+        aria2c_bin,
+        # RPC
+        "--enable-rpc=true",
+        "--rpc-listen-all=false",
+        "--rpc-listen-port=6800",
+        "--rpc-max-request-size=1024M",
+        # Download behaviour
+        f"--dir={DOWNLOAD_DIR}",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=true",
+        "--continue=true",
+        "--check-integrity=true",
+        "--reuse-uri=true",
+        "--disk-cache=40M",
+        "--split=10",
+        "--min-split-size=10M",
+        "--max-connection-per-server=10",
+        "--max-concurrent-downloads=1000",
+        "--optimize-concurrent-downloads=true",
+        "--max-file-not-found=0",
+        "--max-tries=20",
+        "--http-accept-gzip=true",
+        "--check-certificate=false",
+        "--content-disposition-default-utf8=true",
+        "--user-agent=Wget/1.12",
+        # BitTorrent
+        "--enable-dht=true",
+        "--bt-enable-lpd=true",
+        "--bt-detach-seed-only=true",
+        "--bt-remove-unselected-file=true",
+        "--bt-max-peers=0",
+        "--seed-time=0",
+        "--follow-torrent=mem",
+        "--peer-id-prefix=-qB4520-",
+        "--peer-agent=qBittorrent/4.5.2",
+        # Output
+        "--quiet=true",
+        "--summary-interval=0",
+        "--max-upload-limit=1K",
+    ]
+
+    if tracker_list:
+        cmd.append(f"--bt-tracker={tracker_list}")
+
     try:
         _process = await asyncio.create_subprocess_exec(
-            aria2c_bin,
-            "--enable-rpc=true",
-            "--rpc-listen-all=false",
-            "--rpc-listen-port=6800",
-            f"--dir={DOWNLOAD_DIR}",
-            "--allow-overwrite=true",
-            "--auto-file-renaming=true",
-            "--split=8",
-            "--max-connection-per-server=8",
-            "--min-split-size=1048576",
-            "--quiet=true",
-            # BitTorrent options
-            "--enable-dht=true",
-            "--bt-enable-lpd=true",
-            "--enable-peer-exchange=true",
-            "--seed-time=0",
-            "--bt-save-metadata=true",
-            "--bt-load-saved-metadata=true",
+            *cmd,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )

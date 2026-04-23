@@ -3,9 +3,11 @@
 import asyncio
 import logging
 import os
+import tempfile
 import time
 import urllib.parse
 
+import aiohttp
 from pyrogram import Client
 
 from core.config import ADMIN_IDS
@@ -14,6 +16,8 @@ from core.message import SafeMessage
 from utils.aria2_client import (
     ChatDownloadState,
     DownloadEntry,
+    add_magnet,
+    add_torrent,
     add_uri,
     bt_name_from_aria2,
     cleanup_download_status_entry,
@@ -29,7 +33,8 @@ from utils.aria2_client import (
     remove_download,
     tell_status,
 )
-from utils.fileio import file_exists
+from utils.fileio import file_exists, remove_file
+from utils.torrent_utils import download_torrent_file, is_magnet, is_torrent_url
 from utils.ytdl_utils import validate_url
 
 logger = logging.getLogger(__name__)
@@ -374,15 +379,16 @@ async def _monitor_download(
     "download",
     category="Media",
     description=(
-        "Download a file via aria2c to the configured download directory. "
-        "Use /upload to send it to Telegram or Google Drive afterwards."
+        "Download a file via aria2c. Supports HTTP/HTTPS URLs, magnet links, "
+        ".torrent file URLs, and .torrent file attachments. "
+        "Use /upload to send the result to Telegram or Google Drive."
     ),
     plugin="download",
-    usage="<url>",
+    usage="<url|magnet:|torrent-url|.torrent attachment>",
     aliases=["dl"],
 )
 async def download_command(client: Client, message: SafeMessage) -> None:
-    """Starts an aria2c download for the given URL.
+    """Starts an aria2c download from a URL, magnet link, torrent URL, or .torrent attachment.
 
     The file is saved to the configured download directory and its local path
     is sent as a reply on completion. Use ``/upload`` to forward the file to
@@ -401,19 +407,6 @@ async def download_command(client: Client, message: SafeMessage) -> None:
         )
         return
 
-    if len(message.command) < 2:
-        await message.reply_text(
-            "**Usage:** `/download <url>`\n\n"
-            "**Example:**\n"
-            "• `/download https://example.com/file.zip`",
-        )
-        return
-
-    url = message.command[1]
-    if not validate_url(url):
-        await message.reply_text("❌ **Invalid URL.** Only public HTTP/HTTPS URLs are supported.")
-        return
-
     if not message.from_user:
         await message.reply_text("❌ Unable to determine your user identity for this request.")
         return
@@ -421,6 +414,55 @@ async def download_command(client: Client, message: SafeMessage) -> None:
     chat_id = message.chat.id
     user_id = message.from_user.id
 
+    _USAGE = (
+        "**Usage:** `/download <url|magnet-link|torrent-url>`\n\n"
+        "**Supported inputs:**\n"
+        "• `/download https://example.com/file.zip`\n"
+        "• `/download magnet:?xt=urn:btih:...`\n"
+        "• `/download https://example.com/file.torrent`\n"
+        "• Send a `.torrent` file with `/download` as caption\n"
+        "• Reply to a `.torrent` file with `/download`\n\n"
+        "Use /upload to send the downloaded file to Telegram or Google Drive."
+    )
+
+    # --- Phase 1: Detect input type (no I/O) ---
+    input_kind: str = ""  # "url" | "magnet" | "torrent_url" | "replied_doc" | "attached_doc"
+    replied = message.reply_to_message
+    replied_doc = replied.document if replied is not None else None
+    replied_doc_name = replied_doc.file_name if replied_doc is not None else ""
+
+    if (
+        replied is not None
+        and replied_doc is not None
+        and replied_doc_name.lower().endswith(".torrent")
+    ):
+        input_kind = "replied_doc"
+    elif message.document is not None:
+        doc_name = message.document.file_name or ""
+        if not doc_name.lower().endswith(".torrent"):
+            await message.reply_text(
+                "❌ **Invalid attachment.** Only `.torrent` files are supported."
+            )
+            return
+        input_kind = "attached_doc"
+    elif len(message.command) >= 2:
+        arg = message.command[1]
+        if is_magnet(arg):
+            input_kind = "magnet"
+        elif is_torrent_url(arg):
+            input_kind = "torrent_url"
+        elif validate_url(arg):
+            input_kind = "url"
+        else:
+            await message.reply_text(
+                "❌ **Invalid input.** Could not recognise the provided argument.\n\n" + _USAGE
+            )
+            return
+    else:
+        await message.reply_text(_USAGE)
+        return
+
+    # --- Phase 2: Single health check gate ---
     if not await health_check():
         await message.reply_text(
             "❌ **aria2c daemon is unresponsive and could not be restarted.**"
@@ -428,20 +470,80 @@ async def download_command(client: Client, message: SafeMessage) -> None:
         )
         return
 
+    # --- Phase 3: Process the validated input ---
+    gid: str | None = None
+    initial_name: str = "Fetching metadata…"
+    source_url: str = ""
+    tmp_torrent: str | None = None
+
     try:
-        gid = await add_uri(url)
+        if input_kind == "url":
+            url_arg = message.command[1]
+            gid = await add_uri(url_arg)
+            parsed = urllib.parse.urlparse(url_arg)
+            initial_name = os.path.basename(parsed.path) or "download"
+            source_url = url_arg
+
+        elif input_kind == "magnet":
+            mag_arg = message.command[1]
+            gid = await add_magnet(mag_arg)
+            source_url = mag_arg
+
+        elif input_kind == "torrent_url":
+            turl_arg = message.command[1]
+            try:
+                tmp_torrent = await download_torrent_file(turl_arg)
+            except (aiohttp.ClientError, ValueError) as exc:
+                await message.reply_text(f"❌ **Failed to download .torrent file:**\n`{exc}`")
+                return
+            gid = await add_torrent(tmp_torrent)
+            parsed = urllib.parse.urlparse(turl_arg)
+            basename = os.path.basename(parsed.path)
+            initial_name = os.path.splitext(basename)[0] if basename else "Fetching metadata…"
+            source_url = turl_arg
+
+        elif input_kind == "replied_doc":
+            fd, tmp_torrent = await asyncio.to_thread(tempfile.mkstemp, suffix=".torrent")
+            await asyncio.to_thread(os.close, fd)
+            downloaded_path = await replied.download(file_name=tmp_torrent)  # type: ignore[union-attr]
+            if not downloaded_path or not await file_exists(downloaded_path):
+                await message.reply_text("❌ Failed to download the replied `.torrent` file.")
+                return
+            gid = await add_torrent(downloaded_path)
+            initial_name = os.path.splitext(replied_doc_name)[0] or "Fetching metadata…"
+            source_url = f"attachment:{replied_doc_name}"
+
+        elif input_kind == "attached_doc":
+            doc_name = message.document.file_name or ""  # type: ignore[union-attr]
+            fd, tmp_torrent = await asyncio.to_thread(tempfile.mkstemp, suffix=".torrent")
+            await asyncio.to_thread(os.close, fd)
+            downloaded_path = await message.download(file_name=tmp_torrent)
+            if not downloaded_path or not await file_exists(downloaded_path):
+                await message.reply_text("❌ Failed to download the attached .torrent file.")
+                return
+            gid = await add_torrent(downloaded_path)
+            initial_name = os.path.splitext(doc_name)[0] or "Fetching metadata…"
+            source_url = f"attachment:{doc_name}"
+
     except Exception as exc:
-        logger.error("aria2.addUri failed: %s", exc, exc_info=True)
+        logger.error("aria2 add failed: %s", exc, exc_info=True)
         await message.reply_text(f"❌ **Failed to add download:**\n`{exc}`")
         return
 
-    # Derive an initial filename from the URL.
-    parsed = urllib.parse.urlparse(url)
-    initial_name = os.path.basename(parsed.path) or "download"
+    finally:
+        if tmp_torrent and await file_exists(tmp_torrent):
+            try:
+                await remove_file(tmp_torrent)
+            except OSError:
+                pass
+
+    if gid is None:
+        await message.reply_text("❌ **Failed to add download:** no GID returned.")
+        return
 
     entry: DownloadEntry = {
         "gid": gid,
-        "url": url,
+        "url": source_url,
         "user_id": user_id,
         "command_message_id": message.id,
         "status": "pending",
@@ -460,13 +562,25 @@ async def download_command(client: Client, message: SafeMessage) -> None:
     state = get_chat_state(chat_id)
     async with state.lock:
         state.entries[gid] = entry
+        if state.status_message is not None:
+            try:
+                await state.status_message.delete()
+            except Exception:
+                pass
+            state.status_message = None
+        state.last_edit = 0.0
+        await refresh_status_message(
+            client,
+            chat_id,
+            state,
+            reply_to_message_id=message.id,
+        )
 
-    # Spawn a per-GID monitoring task and store the handle for cancellation.
     state.tasks[gid] = asyncio.create_task(_monitor_download(client, chat_id, gid))
     logger.info(
-        "command=download queued gid=%s url=%s user_id=%d chat_id=%d msg_id=%d filename=%s",
+        "command=download queued gid=%s source=%s user_id=%d chat_id=%d msg_id=%d filename=%s",
         gid,
-        url,
+        source_url,
         user_id,
         chat_id,
         message.id,
