@@ -242,10 +242,15 @@ class DownloadProgress(TypedDict, total=False):
     filename: str
 
 
-# Protocols that require yt-dlp's built-in segment downloader and cannot be
-# handled by aria2c (which only fetches a single URL).
+# HLS protocols that aria2c cannot handle natively but can be downloaded via
+# ffmpeg as an external subprocess when ffmpeg is available on PATH.
+_HLS_PROTOCOLS: frozenset[str] = frozenset({"m3u8", "m3u8_native"})
+
+# Adaptive/segmented protocols that neither aria2c nor the ffmpeg-assisted path
+# support.  Downloads using these protocols fall back to yt-dlp's built-in
+# downloader.
 _ARIA2C_UNSUPPORTED_PROTOCOLS: frozenset[str] = frozenset(
-    {"m3u8", "m3u8_native", "http_dash_segments", "ism", "f4m"},
+    {"http_dash_segments", "ism", "f4m"},
 )
 
 
@@ -305,6 +310,7 @@ class StreamTask(TypedDict):
     format_id: str
     ext: str
     is_video_stream: bool
+    is_hls: bool
 
 
 class ExtractResult(TypedDict):
@@ -395,6 +401,7 @@ async def extract_for_aria2(
                 raise _AdaptiveStreamError(
                     f"Stream {i} uses adaptive protocol '{proto}' unsupported by aria2c"
                 )
+            fmt_is_hls = proto in _HLS_PROTOCOLS
             fmt_ext = str(fmt.get("ext", "bin"))
             raw_vcodec = fmt.get("vcodec")
             is_video = isinstance(raw_vcodec, str) and raw_vcodec != "none"
@@ -415,6 +422,7 @@ async def extract_for_aria2(
                     format_id=fmt_id,
                     ext=fmt_ext,
                     is_video_stream=is_video,
+                    is_hls=fmt_is_hls,
                 )
             )
     else:
@@ -433,6 +441,7 @@ async def extract_for_aria2(
             raise _AdaptiveStreamError(
                 f"Stream uses adaptive protocol '{proto}' unsupported by aria2c"
             )
+        single_is_hls = proto in _HLS_PROTOCOLS
         fmt_ext = str(single_fmt.get("ext", "bin"))
         http_headers = single_fmt.get("http_headers")
         single_headers: dict[str, str] = (
@@ -452,6 +461,7 @@ async def extract_for_aria2(
                 format_id=fmt_id,
                 ext=fmt_ext,
                 is_video_stream=is_video,
+                is_hls=single_is_hls,
             )
         )
 
@@ -1099,7 +1109,7 @@ def build_video_format_buttons(
     Returns:
         Nested button list ready for ``InlineKeyboardMarkup``.
     """
-    best_video: dict[tuple[int, str], dict[str, object]] = {}
+    best_video: dict[tuple[int, str, bool], dict[str, object]] = {}
     for fmt in formats:
         raw_vcodec = fmt.get("vcodec")
         height = fmt.get("height")
@@ -1108,7 +1118,12 @@ def build_video_format_buttons(
         if not isinstance(height, int) or height <= 0:
             continue
         norm = normalize_vcodec(raw_vcodec)
-        key = (height, norm)
+        # Include is_hls in the dedup key so HLS and non-HLS formats at the
+        # same resolution are kept as separate entries instead of one
+        # silently replacing the other.
+        proto = str(fmt.get("protocol", ""))
+        is_hls_fmt = proto in _HLS_PROTOCOLS
+        key = (height, norm, is_hls_fmt)
         vbr_raw = fmt.get("vbr")
         vbr = float(vbr_raw) if isinstance(vbr_raw, (int, float)) else 0.0
         existing = best_video.get(key)
@@ -1158,7 +1173,7 @@ def build_video_format_buttons(
         if isinstance(ext_val, str) and ext_val:
             label += f" • {ext_val}"
         if isinstance(vbr_val, (int, float)) and vbr_val > 0:
-            label += f" • {float(vbr_val):.1f} Mbps"
+            label += f" • {float(vbr_val):.1f}K"
         if len(label) > 64:
             label = label[:61] + "..."
 
@@ -1423,6 +1438,119 @@ async def monitor_aria2_downloads(
         await asyncio.sleep(2.0)
 
 
+async def _download_hls_ffmpeg(
+    stream: StreamTask,
+    output_path: str,
+    status_entry: StatusEntry,
+    refresh: RefreshStatusCallback,
+    short_id: str,
+    start_time: float,
+) -> None:
+    """Downloads an HLS/m3u8 stream to disk using ffmpeg.
+
+    Runs ``ffmpeg -i <m3u8_url> -c copy <output_path>`` as an async
+    subprocess and monitors download progress by polling the output file
+    size.  Because the total size of an HLS stream is not known in advance,
+    ``status_entry["total_bytes"]`` is left at ``0.0`` and
+    ``progress_pct`` is reported as ``0.0`` throughout; the panel still
+    shows live download speed and elapsed time.
+
+    Args:
+        stream: HLS stream descriptor from :func:`extract_for_aria2`.
+        output_path: Absolute path where ffmpeg should write the output file.
+        status_entry: Mutable status entry used for progress display.
+        refresh: Async callable that re-renders the shared status panel.
+        short_id: Session identifier for log context.
+        start_time: Unix timestamp when the download phase started.
+
+    Returns:
+        None
+
+    Raises:
+        OSError: When ffmpeg is not found on PATH or the download fails.
+    """
+    ffmpeg_bin = await asyncio.to_thread(shutil.which, "ffmpeg")
+    if not ffmpeg_bin:
+        raise OSError("ffmpeg not found on PATH; cannot download HLS stream")
+
+    # Build the ffmpeg command.  HTTP headers (e.g. cookies, referer) are
+    # forwarded via the -headers option so authenticated HLS playlists work.
+    cmd: list[str] = [ffmpeg_bin, "-y"]
+    if stream["headers"]:
+        header_str = "\r\n".join(f"{k}: {v}" for k, v in stream["headers"].items())
+        cmd += ["-headers", header_str]
+    cmd += ["-i", stream["url"], "-c", "copy", output_path]
+
+    logger.info(
+        "[%s] hls-ffmpeg start filename=%s",
+        short_id,
+        stream["filename"],
+    )
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+
+    last_size = 0.0
+    last_tick = time.time()
+
+    try:
+        while True:
+            # Check if ffmpeg has finished.
+            done = proc.returncode is not None
+            if not done:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    done = True
+                except TimeoutError:
+                    pass
+
+            # Update progress from output file size.
+            try:
+                size = float(os.path.getsize(output_path))
+            except OSError:
+                size = 0.0
+
+            now = time.time()
+            elapsed_tick = now - last_tick
+            speed = (size - last_size) / elapsed_tick if elapsed_tick > 0 else 0.0
+            last_size = size
+            last_tick = now
+
+            status_entry["current_bytes"] = size
+            status_entry["total_bytes"] = 0.0  # Unknown for HLS
+            status_entry["speed"] = max(speed, 0.0)
+            status_entry["progress_pct"] = 0.0
+            status_entry["eta"] = 0.0
+            status_entry["elapsed"] = now - start_time
+            await refresh()
+
+            if done:
+                break
+
+    except asyncio.CancelledError:
+        proc.kill()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except TimeoutError:
+            pass
+        raise
+
+    if proc.returncode != 0:
+        raise OSError(
+            f"ffmpeg HLS download failed with exit code {proc.returncode} for {stream['filename']}"
+        )
+
+    logger.info(
+        "[%s] hls-ffmpeg complete filename=%s size=%d",
+        short_id,
+        stream["filename"],
+        int(last_size),
+    )
+
+
 async def download_via_aria2c(
     url: str,
     format_id: str,
@@ -1459,8 +1587,22 @@ async def download_via_aria2c(
     )
     streams = extract_result["streams"]
 
+    # Partition streams into HLS (handled by ffmpeg subprocess) and regular
+    # (handled by the aria2c RPC daemon).
+    hls_streams: list[tuple[int, StreamTask, str]] = []  # (index, stream, path)
+    aria2c_streams: list[tuple[int, StreamTask, str]] = []  # (index, stream, path)
+
+    stream_paths: list[str] = []
+    for i, stream in enumerate(streams):
+        path = str(DOWNLOAD_DIR_PATH / stream["filename"])
+        stream_paths.append(path)
+        if stream["is_hls"]:
+            hls_streams.append((i, stream, path))
+        else:
+            aria2c_streams.append((i, stream, path))
+
     gids: list[str] = []
-    for stream in streams:
+    for _, stream, _ in aria2c_streams:
         gid = await _aria2.add_uri(
             stream["url"],
             headers=stream["headers"] or None,
@@ -1473,8 +1615,6 @@ async def download_via_aria2c(
             gid,
             stream["filename"],
         )
-
-    stream_paths = [str(DOWNLOAD_DIR_PATH / stream["filename"]) for stream in streams]
 
     async def _cleanup_partial_downloads() -> None:
         for gid in gids:
@@ -1489,13 +1629,27 @@ async def download_via_aria2c(
                 pass
 
     try:
-        await monitor_aria2_downloads(
-            gids,
-            status_entry,
-            refresh,
-            short_id,
-            start_time,
-        )
+        # Download HLS streams sequentially via ffmpeg, then wait for any
+        # non-HLS streams queued in aria2c.
+        for _, stream, path in hls_streams:
+            await _download_hls_ffmpeg(
+                stream,
+                path,
+                status_entry,
+                refresh,
+                short_id,
+                start_time,
+            )
+
+        if gids:
+            await monitor_aria2_downloads(
+                gids,
+                status_entry,
+                refresh,
+                short_id,
+                start_time,
+            )
+
     except asyncio.CancelledError:
         await _cleanup_partial_downloads()
         raise
