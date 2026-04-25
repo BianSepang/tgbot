@@ -227,6 +227,7 @@ class YdlOptions(TypedDict, total=False):
     progress_hooks: list[Callable[[dict[str, object]], None]]
     external_downloader: str
     cookiefile: str
+    concurrent_fragment_downloads: int
 
 
 class DownloadProgress(TypedDict, total=False):
@@ -355,16 +356,17 @@ async def extract_for_aria2(
 
     if is_audio:
         options["format"] = format_id if format_id else "bestaudio/best"
-    elif convert_to_mp4 and "+" in format_id:
-        video_part = format_id.split("+")[0]
+    else:
+        # Always prefer M4A/AAC audio for video downloads so the merged
+        # container is broadly compatible.  Falls back through lower-quality
+        # m4a, then any bestaudio, then video-only if no audio exists.
+        video_part = format_id.split("+")[0] if "+" in format_id else format_id
         options["format"] = (
             f"{video_part}+bestaudio[ext=m4a]"
             f"/{video_part}+bestaudio[acodec^=mp4a]"
             f"/{video_part}+bestaudio"
             f"/{video_part}"
         )
-    else:
-        options["format"] = format_id
 
     def _extract() -> dict[str, object]:
         with yt_dlp.YoutubeDL(options) as ydl:  # pyright: ignore[reportArgumentType]
@@ -767,6 +769,10 @@ async def download_video(
         "quiet": True,
         "no_warnings": True,
         "writethumbnail": True,
+        # Download up to 4 fragments in parallel for HLS/DASH streams.  This
+        # prevents the apparent speed collapse near the end of a fragmented
+        # download where trailing segments are individually very small.
+        "concurrent_fragment_downloads": 4,
     }
     options.update(cast(YdlOptions, _cookies_opts()))
 
@@ -780,26 +786,25 @@ async def download_video(
                     "preferredquality": "192",
                 },
             ]
-    elif convert_to_mp4:
-        # Prefer AAC/M4A audio so the merged streams are MP4-compatible.
-        # Opus audio cannot be cleanly muxed into MP4 containers, which causes
-        # yt-dlp to silently fall back to webm/mkv even when
-        # merge_output_format is set.
-        if "+" in format_id:
-            video_part = format_id.split("+")[0]
-            options["format"] = (
-                f"{video_part}+bestaudio[ext=m4a]"
-                f"/{video_part}+bestaudio[acodec^=mp4a]"
-                f"/{video_part}+bestaudio"
-                f"/{video_part}"
-            )
-        options["merge_output_format"] = "mp4"
-        options["postprocessors"] = [
-            {
-                "key": "FFmpegVideoRemuxer",
-                "preferedformat": "mp4",
-            },
-        ]
+    else:
+        # Always prefer M4A/AAC audio for video downloads — AAC is broadly
+        # container-compatible and avoids silent fallback to webm/mkv when
+        # Opus audio is paired with an MP4 video stream.
+        video_part = format_id.split("+")[0] if "+" in format_id else format_id
+        options["format"] = (
+            f"{video_part}+bestaudio[ext=m4a]"
+            f"/{video_part}+bestaudio[acodec^=mp4a]"
+            f"/{video_part}+bestaudio"
+            f"/{video_part}"
+        )
+        if convert_to_mp4:
+            options["merge_output_format"] = "mp4"
+            options["postprocessors"] = [
+                {
+                    "key": "FFmpegVideoRemuxer",
+                    "preferedformat": "mp4",
+                },
+            ]
 
     if progress_hook is not None:
 
@@ -1282,25 +1287,42 @@ async def monitor_download_progress(
                     break
 
                 drained = True
-                for update_key, entry_key in (
-                    ("downloaded_bytes", "current_bytes"),
-                    ("total_bytes", "total_bytes"),
-                    ("speed", "speed"),
-                    ("eta", "eta"),
-                ):
-                    val = update.get(update_key)
-                    if isinstance(val, (int, float)):
-                        status_entry[entry_key] = float(val)  # type: ignore[literal-required]
+                update_status = update.get("status")
 
-                if status_entry["total_bytes"] == 0.0:
-                    total_estimate = update.get("total_bytes_estimate")
-                    if isinstance(total_estimate, (int, float)):
-                        status_entry["total_bytes"] = float(total_estimate)
+                if update_status == "finished":
+                    # All fragments have been fetched; yt-dlp is now in its
+                    # post-processing phase (concatenating or muxing with
+                    # ffmpeg).  Transition the panel to "processing" so the
+                    # user sees meaningful feedback instead of a stalled
+                    # near-zero speed bar.
+                    status_entry["status"] = "processing"
+                    status_entry["speed"] = 0.0
+                    status_entry["eta"] = 0.0
+                    status_entry["progress_pct"] = 100.0
+                    status_entry["elapsed"] = time.time() - start_time
+                else:
+                    # Active download — update all transfer metrics.
+                    for update_key, entry_key in (
+                        ("downloaded_bytes", "current_bytes"),
+                        ("total_bytes", "total_bytes"),
+                        ("speed", "speed"),
+                        ("eta", "eta"),
+                    ):
+                        val = update.get(update_key)
+                        if isinstance(val, (int, float)):
+                            status_entry[entry_key] = float(val)  # type: ignore[literal-required]
 
-                downloaded = status_entry["current_bytes"]
-                total = status_entry["total_bytes"]
-                status_entry["progress_pct"] = (downloaded * 100.0 / total) if total > 0 else 0.0
-                status_entry["elapsed"] = time.time() - start_time
+                    if status_entry["total_bytes"] == 0.0:
+                        total_estimate = update.get("total_bytes_estimate")
+                        if isinstance(total_estimate, (int, float)):
+                            status_entry["total_bytes"] = float(total_estimate)
+
+                    downloaded = status_entry["current_bytes"]
+                    total = status_entry["total_bytes"]
+                    status_entry["progress_pct"] = (
+                        (downloaded * 100.0 / total) if total > 0 else 0.0
+                    )
+                    status_entry["elapsed"] = time.time() - start_time
 
             if drained:
                 await refresh()
