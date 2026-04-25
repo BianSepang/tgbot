@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from typing import TypedDict
 
-from pyrogram import Client
+from pyrogram.client import Client
 from pyrogram.errors import FloodWait
 from pyrogram.types import Message
 
@@ -165,7 +165,7 @@ async def _upload_folder(
     Returns:
         None
     """
-    chat_id = message.chat.id
+    chat_id = message.chat_id
     state = get_chat_state(chat_id)
     folder_start = time.time()
 
@@ -512,7 +512,7 @@ async def upload_command(client: Client, message: SafeMessage) -> None:
         )
         return
 
-    chat_id = message.chat.id
+    chat_id = message.chat_id
     upload_id = uuid.uuid4().hex[:8]
     cancel_event = asyncio.Event()
 
@@ -598,7 +598,7 @@ async def _run_upload(
         None
     """
     reply = message.reply_to_message
-    chat_id = message.chat.id
+    chat_id = message.chat_id
     state = get_chat_state(chat_id)
 
     file_path: Path | None = None

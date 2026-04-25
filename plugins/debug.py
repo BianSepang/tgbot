@@ -10,7 +10,7 @@ import traceback
 from typing import Any
 
 from meval import meval
-from pyrogram import Client
+from pyrogram.client import Client
 
 from core.filters import admin_filter
 from core.handler import command

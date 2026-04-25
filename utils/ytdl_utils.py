@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 import yt_dlp
-from pyrogram import Client
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardButtonBuy
+from pyrogram.client import Client
+from pyrogram.types import InlineKeyboardButton
 
 from core.config import DOWNLOAD_DIR_PATH, YTDL_COOKIES_FILE
 from core.message import SafeCallbackQuery
@@ -1084,7 +1084,7 @@ async def validate_session_owner(
 def build_video_format_buttons(
     formats: list[dict[str, object]],
     short_id: str,
-) -> list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]]:
+) -> list[list[InlineKeyboardButton]]:
     """Builds inline keyboard buttons for available video formats.
 
     Args:
@@ -1136,7 +1136,7 @@ def build_video_format_buttons(
             ],
         ]
 
-    buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
+    buttons: list[list[InlineKeyboardButton]] = []
     for fmt in sorted_video:
         format_id_val = fmt.get("format_id")
         if not isinstance(format_id_val, str) or not validate_format_id(format_id_val):
@@ -1171,7 +1171,7 @@ def build_video_format_buttons(
 def build_audio_format_buttons(
     formats: list[dict[str, object]],
     short_id: str,
-) -> list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]]:
+) -> list[list[InlineKeyboardButton]]:
     """Builds inline keyboard buttons for available audio-only formats.
 
     Args:
@@ -1214,7 +1214,7 @@ def build_audio_format_buttons(
             ],
         ]
 
-    buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
+    buttons: list[list[InlineKeyboardButton]] = []
     for fmt in audio_formats:
         format_id_val = fmt.get("format_id")
         if not isinstance(format_id_val, str):

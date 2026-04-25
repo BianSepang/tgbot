@@ -8,7 +8,7 @@ import time
 import urllib.parse
 
 import aiohttp
-from pyrogram import Client
+from pyrogram.client import Client
 
 from core.config import ADMIN_IDS
 from core.handler import command
@@ -411,7 +411,7 @@ async def download_command(client: Client, message: SafeMessage) -> None:
         await message.reply_text("❌ Unable to determine your user identity for this request.")
         return
 
-    chat_id = message.chat.id
+    chat_id = message.chat_id
     user_id = message.from_user.id
 
     _USAGE = (
@@ -634,7 +634,7 @@ async def cancel_command(client: Client, message: SafeMessage) -> None:
         )
         return
 
-    chat_id = message.chat.id
+    chat_id = message.chat_id
     state = get_chat_state(chat_id)
     user_id = message.from_user.id if message.from_user else 0
     is_admin = user_id in ADMIN_IDS

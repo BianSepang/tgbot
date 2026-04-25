@@ -1,10 +1,9 @@
 """Interactive help menu handlers."""
 
-from pyrogram import Client
+from pyrogram.client import Client
 from pyrogram.errors import RPCError
 from pyrogram.types import (
     InlineKeyboardButton,
-    InlineKeyboardButtonBuy,
     InlineKeyboardMarkup,
 )
 
@@ -25,7 +24,7 @@ def get_categories_keyboard() -> InlineKeyboardMarkup:
     """
     _row_size = 3
     categories = list(HELP_REGISTRY.keys())
-    buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = [
+    buttons: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(cat, callback_data=f"help_cat_{cat}")
             for cat in categories[i : i + _row_size]

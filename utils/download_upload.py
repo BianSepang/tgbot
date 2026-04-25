@@ -8,7 +8,7 @@ from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from pyrogram import Client
+from pyrogram.client import Client
 from pyrogram.types import Message
 
 from core.config import DOWNLOAD_DIR_PATH

@@ -3,7 +3,7 @@
 import time
 from typing import Literal, TypedDict, cast
 
-from pyrogram import Client
+from pyrogram.client import Client
 
 SESSION_TTL_SECONDS: float = 3600.0
 

@@ -10,9 +10,11 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from pyrogram import Client, filters
+from pyrogram import filters
+from pyrogram.client import Client
 from pyrogram.filters import Filter
-from pyrogram.handlers import CallbackQueryHandler, MessageHandler
+from pyrogram.handlers.callback_query_handler import CallbackQueryHandler
+from pyrogram.handlers.message_handler import MessageHandler
 from pyrogram.types import CallbackQuery, Message
 
 from core.filters import base_access_filter, enabled_filter

@@ -2,7 +2,7 @@
 
 import time
 
-from pyrogram import Client
+from pyrogram.client import Client
 
 from core.handler import command
 from core.message import SafeMessage

@@ -77,7 +77,15 @@ class SafeMessage:
     @property
     def chat(self) -> Chat:
         """Chat in which the message was sent."""
+        assert self._msg.chat is not None, "Message.chat is None"
         return self._msg.chat
+
+    @property
+    def chat_id(self) -> int:
+        """Unique identifier for the chat this message was sent in."""
+        assert self._msg.chat is not None, "Message.chat is None"
+        assert self._msg.chat.id is not None, "Chat.id is None"
+        return self._msg.chat.id
 
     @property
     def from_user(self) -> User | None:

@@ -1,6 +1,6 @@
 """Admin-only commands for enabling and disabling commands and plugins."""
 
-from pyrogram import Client
+from pyrogram.client import Client
 
 from core.filters import admin_filter
 from core.handler import command, on_callback_query

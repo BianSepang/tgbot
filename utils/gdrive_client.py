@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TypedDict
 
 import aiohttp
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardButtonBuy, InlineKeyboardMarkup
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from utils.download_upload import format_size
 from utils.fileio import close_file, file_size, open_binary, read_text, seek_and_read
@@ -191,7 +191,7 @@ def build_gdlist_keyboard(
         :class:`~pyrogram.types.InlineKeyboardMarkup` when at least one
         navigation button is needed, otherwise ``None``.
     """
-    buttons: list[InlineKeyboardButton | InlineKeyboardButtonBuy] = []
+    buttons: list[InlineKeyboardButton] = []
     if has_prev:
         token_str = prev_token or ""
         buttons.append(

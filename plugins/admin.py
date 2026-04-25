@@ -4,7 +4,7 @@ import logging
 import os
 import signal
 
-from pyrogram import Client
+from pyrogram.client import Client
 
 from core.filters import admin_filter
 from core.handler import command
@@ -58,6 +58,6 @@ async def restart_command(client: Client, message: SafeMessage) -> None:
     del client
     reply = await message.reply_text("Restarting bot...")
     logger.info("Restart command received. Restarting bot...")
-    await save_restart_message(message.chat.id, reply.id)
+    await save_restart_message(message.chat_id, reply.id)
     restart_event.set()
     os.kill(os.getpid(), signal.SIGTERM)

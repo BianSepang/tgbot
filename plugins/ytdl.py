@@ -7,10 +7,9 @@ import urllib.parse
 import uuid
 from typing import Literal, cast
 
-from pyrogram import Client
+from pyrogram.client import Client
 from pyrogram.types import (
     InlineKeyboardButton,
-    InlineKeyboardButtonBuy,
     InlineKeyboardMarkup,
 )
 from yt_dlp.utils import DownloadError
@@ -125,7 +124,7 @@ async def ytdl_command(client: Client, message: SafeMessage) -> None:
             short_id,
             input_text,
             message.from_user.id,
-            message.chat.id,
+            message.chat_id,
             message.id,
         )
 
@@ -175,11 +174,11 @@ async def ytdl_command(client: Client, message: SafeMessage) -> None:
                 input_text,
                 len(entries),
                 message.from_user.id if message.from_user else 0,
-                message.chat.id,
+                message.chat_id,
                 message.id,
             )
 
-            buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = []
+            buttons: list[list[InlineKeyboardButton]] = []
             for i, entry in enumerate(entries):
                 title = entry.get("title", "Unknown Title")
                 title_text = title if isinstance(title, str) else "Unknown Title"
@@ -250,7 +249,7 @@ async def handle_ytdl_type_selection(client: Client, query: SafeCallbackQuery) -
             buttons = _build_audio_format_buttons(formats, short_id)
 
         if not buttons:
-            buttons: list[list[InlineKeyboardButton | InlineKeyboardButtonBuy]] = [
+            buttons: list[list[InlineKeyboardButton]] = [
                 [
                     InlineKeyboardButton(
                         "🎥 Default Quality",
@@ -307,7 +306,7 @@ async def _execute_download(
     _cmd_msg_id: int | None = ytdl_state[short_id].get("command_message_id")
     owner_id = ytdl_state[short_id].get("user_id")
 
-    chat_id = query.message.chat.id
+    chat_id = query.message.chat_id
     state = get_chat_state(chat_id)
     cancel_event = asyncio.Event()
     current_task = asyncio.current_task()
@@ -480,7 +479,7 @@ async def _execute_download(
 
         await _send_download_result(
             client,
-            chat_id=query.message.chat.id,
+            chat_id=query.message.chat_id,
             file_path=file_path,
             file_name=file_name,
             title=dl_info["title"],
@@ -824,7 +823,7 @@ async def handle_ytsearch_selection(client: Client, query: SafeCallbackQuery) ->
         ytdl_short_id,
         video_url,
         query.from_user.id if query.from_user else 0,
-        query.message.chat.id,
+        query.message.chat_id,
     )
 
     keyboard = InlineKeyboardMarkup(

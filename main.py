@@ -7,7 +7,7 @@ import signal
 import sys
 from enum import Enum, auto
 
-from pyrogram import Client
+from pyrogram.client import Client
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, RPCError
 

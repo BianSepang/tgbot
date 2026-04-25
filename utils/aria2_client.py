@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal, TypedDict, cast
 
 import aiohttp
-from pyrogram import Client
+from pyrogram.client import Client
 
 from core.config import DOWNLOAD_DIR, STATUS_MESSAGE_EDIT_INTERVAL_SECONDS
 from core.message import SafeMessage
