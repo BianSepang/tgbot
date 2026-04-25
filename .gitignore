@@ -76,6 +76,7 @@ bot_state.db
 
 # Telegram session files
 *.session
+*.session-journal
 
 # Cookies file
 cookies.txt
