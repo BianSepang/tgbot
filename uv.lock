@@ -702,6 +702,15 @@ wheels = [
 ]
 
 [[package]]
+name = "patool"
+version = "4.0.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e3/c5/2cf8bdb47680b76a7ef9097b2f8335826b1d4a9ae752e355652673905033/patool-4.0.4.tar.gz", hash = "sha256:2f23e2d6513193c28061425d6ddf1f56561ae4003cbe2007fc6d051df273e09a", size = 2010127, upload-time = "2026-01-19T10:59:51.043Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c4/dc/078d7990af0c1fde222e80a520d3e96c14cc30f21af13b06769c85826821/patool-4.0.4-py2.py3-none-any.whl", hash = "sha256:15505e518a3cc1d2f845361e54082f7d382728e93a656ba1e683eaf8f68731ad", size = 88595, upload-time = "2026-01-19T10:58:33.831Z" },
+]
+
+[[package]]
 name = "pillow"
 version = "12.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1030,6 +1039,7 @@ dependencies = [
     { name = "google-auth-httplib2" },
     { name = "kurigram" },
     { name = "meval" },
+    { name = "patool" },
     { name = "pillow" },
     { name = "tgcrypto" },
     { name = "yt-dlp", extra = ["default"] },
@@ -1050,6 +1060,7 @@ requires-dist = [
     { name = "google-auth-httplib2", specifier = ">=0.3.1" },
     { name = "kurigram", specifier = ">=2.2.22" },
     { name = "meval", specifier = ">=1.0.4" },
+    { name = "patool", specifier = ">=4.0.4" },
     { name = "pillow", specifier = ">=12.1.1" },
     { name = "tgcrypto", specifier = ">=1.2.5" },
     { name = "yt-dlp", extras = ["default"], specifier = ">=2026.3.13" },
