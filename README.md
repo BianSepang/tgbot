@@ -33,6 +33,14 @@ Optional, but needed for some features:
 - `aria2c` on `PATH` for `/download`, `/aria`, URL-based `/upload`, and download cancellation
 - Google OAuth2 authorized-user JSON or service account JSON for Google Drive commands
 - `cookies.txt` for `yt-dlp` when you need authenticated or age-gated access
+- System archive tools for non-zip formats used by `/unzip`:
+  - `unrar` or `rar` — for `.rar` archives
+  - `7z` (p7zip) — for `.7z` archives
+  - `tar` — for `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2` (usually pre-installed on Linux)
+
+  `.zip` extraction works out of the box via Python's stdlib. All other formats require the
+  corresponding CLI tool to be available on `PATH`. Missing tools disable only that format;
+  the rest of the bot is unaffected.
 
 ## Quick Start
 
@@ -165,6 +173,14 @@ Notes:
 - `/aria <magnet|torrent-url>` — download a magnet or torrent via `aria2c`
 - `/ytdl <url or search query>` — interactive YouTube downloader/search flow
 - `/cancel <id|all>` — cancel an active download or upload
+
+### File Manager
+
+- `/zip <path>` or `/compress <path>` — compress a file or folder inside `download_dir` into a `.zip` archive
+- `/unzip <archive>` or `/extract <archive>` — extract an archive inside `download_dir`; supports `.zip`, `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.rar`, `.7z`
+
+  If the archive contains a single top-level entry it is placed directly in `download_dir`.
+  Archives with multiple entries are extracted into a subfolder named after the archive stem.
 
 ### Admin
 
