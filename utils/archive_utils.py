@@ -41,12 +41,13 @@ class ProgressInfo(NamedTuple):
     speed: float
 
 
-# Matches 7z's "-bsp1" progress lines, e.g. "  42% 12345678 - file.txt"
-_PROGRESS_RE: re.Pattern[str] = re.compile(r"^\s*(\d+)%(?:\s+(\d+))?")
-
 # Matches total-size header lines emitted before processing begins.
+# Group 1: Physical/Uncompressed Size = N  (extraction headers)
+# Group 2: N bytes (  (zip "Add new data" lines, no Physical Size header)
 _SIZE_RE: re.Pattern[str] = re.compile(
-    r"(?:Physical Size|Uncompressed Size)\s*=\s*(\d+)", re.IGNORECASE
+    r"(?:Physical Size|Uncompressed Size)\s*=\s*(\d+)"
+    r"|,\s*(\d+)\s+bytes\s+\(",
+    re.IGNORECASE,
 )
 
 
@@ -54,13 +55,22 @@ async def _run_7z(
     cmd: list[str],
     on_progress: Callable[[ProgressInfo], Awaitable[None]] | None,
 ) -> None:
-    """Runs a ``7z`` command, streaming stdout in chunks and parsing progress.
+    """Runs a ``7z`` command using a two-phase stdout reading strategy.
 
-    ``-bsp1`` and ``-bse1`` flags must be included in *cmd* so that both
-    progress and error output are routed to stdout.  Progress is read in raw
-    chunks (not line-by-line) because 7z terminates progress lines with ``\\r``
-    rather than ``\\n`` when stdout is piped; ``readline()`` would block until
-    EOF.
+    ``-bsp1`` and ``-bse1`` flags must be included in *cmd* to route both
+    progress and error output to stdout.
+
+    **Phase 1 — header extraction:** ``readline()`` with a 2-second timeout
+    collects the ``\\n``-terminated info lines (e.g. ``Physical Size = N``)
+    that precede the progress phase.  Once 7z enters the progress phase it
+    writes *all* percentage tokens on a single ``\\n``-terminated line,
+    using ``\\x08`` (BS) sequences for in-place terminal updates.
+    ``readline()`` would then block for the entire operation; the timeout
+    detects this and hands off to Phase 2.
+
+    **Phase 2 — progress extraction:** reads 256-byte chunks and scans for
+    ``%`` as the token delimiter.  Each token immediately before ``%``
+    contains the percentage as its trailing digit sequence.
 
     Args:
         cmd: Full argument list starting with ``"7z"``.
@@ -84,73 +94,65 @@ async def _run_7z(
     last_pct: int = -1
     last_bytes: int = 0
     last_tick: float = time.monotonic()
-    # Partial-line buffer: 7z emits progress via \r (not \n), so readline()
-    # would block until EOF.  We read raw chunks and split on both delimiters.
-    buf: bytes = b""
 
-    async def _handle_line(raw: bytes) -> None:
-        nonlocal total_bytes, last_pct, last_bytes, last_tick
-
-        line = raw.decode(errors="replace").strip()
-        if not line:
-            return
-
-        # Detect total-size header lines (appear before processing starts).
-        size_match = _SIZE_RE.search(line)
-        if size_match:
-            candidate = int(size_match.group(1))
-            if candidate > total_bytes:
-                total_bytes = candidate
-            return
-
-        if on_progress is None or b"%" not in raw:
-            return
-
-        prog_match = _PROGRESS_RE.match(line)
-        if not prog_match:
-            return
-
-        pct = int(prog_match.group(1))
-        if pct == last_pct:
-            return
-        last_pct = pct
-
-        if prog_match.group(2) is not None:
-            bytes_done = int(prog_match.group(2))
-        elif total_bytes:
-            bytes_done = int(pct / 100 * total_bytes)
-        else:
-            bytes_done = 0
-
-        now = time.monotonic()
-        dt = now - last_tick
-        speed = (bytes_done - last_bytes) / dt if dt > 0 and bytes_done >= last_bytes else 0.0
-        last_bytes = bytes_done
-        last_tick = now
-
-        await on_progress(ProgressInfo(pct, bytes_done, total_bytes, speed))
-
+    # ------------------------------------------------------------------
+    # Phase 1: readline() with a short timeout to collect size headers.
+    # ------------------------------------------------------------------
+    phase1_eof: bool = False
     while True:
         try:
-            chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout=5.0)
+            raw = await asyncio.wait_for(proc.stdout.readline(), timeout=2.0)
         except TimeoutError:
-            # No output for 5 s — loop again unless the process already exited.
-            if proc.returncode is not None:
-                break
-            continue
-        if not chunk:  # b"" = EOF
+            # Progress stream started (single long line).  Hand off to Phase 2.
             break
+        if not raw:
+            phase1_eof = True
+            break
+        line = raw.decode(errors="replace").strip()
+        size_match = _SIZE_RE.search(line)
+        if size_match:
+            raw_val = size_match.group(1) or size_match.group(2)
+            if raw_val is not None:
+                candidate = int(raw_val)
+                if candidate > total_bytes:
+                    total_bytes = candidate
 
-        buf += chunk
-        # Split on \r or \n so that carriage-return progress lines are handled.
-        parts = re.split(rb"[\r\n]", buf)
-        buf = parts[-1]  # keep any incomplete trailing fragment
-        for raw_line in parts[:-1]:
-            await _handle_line(raw_line)
-
-    # Flush any remaining fragment that lacked a terminator.
-    if buf:
-        await _handle_line(buf)
+    # ------------------------------------------------------------------
+    # Phase 2: scan chunks for '%' as the percentage-token delimiter.
+    # ------------------------------------------------------------------
+    if on_progress is not None and not phase1_eof:
+        buf: bytes = b""
+        while True:
+            try:
+                chunk = await asyncio.wait_for(proc.stdout.read(256), timeout=60.0)
+            except TimeoutError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while b"%" in buf:
+                pct_idx = buf.index(b"%")
+                token = buf[:pct_idx]
+                buf = buf[pct_idx + 1 :]
+                # Strip trailing whitespace and BS/control chars; the trailing
+                # digit sequence is the percentage value.
+                stripped = token.rstrip(b" \t\r\n\x08\x0b\x0c")
+                m = re.search(rb"(\d+)$", stripped)
+                if m:
+                    pct = int(m.group(1))
+                    if 0 <= pct <= 100 and pct != last_pct:
+                        last_pct = pct
+                        bytes_done = int(pct / 100 * total_bytes) if total_bytes else 0
+                        now = time.monotonic()
+                        dt = now - last_tick
+                        speed = (
+                            (bytes_done - last_bytes) / dt
+                            if dt > 0 and bytes_done >= last_bytes
+                            else 0.0
+                        )
+                        last_bytes = bytes_done
+                        last_tick = now
+                        await on_progress(ProgressInfo(pct, bytes_done, total_bytes, speed))
 
     _, stderr_bytes = await proc.communicate()
     if proc.returncode != 0:
