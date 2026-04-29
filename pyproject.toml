@@ -15,7 +15,6 @@ dependencies = [
     "TgCrypto>=1.2.5",
     "yt-dlp[default]>=2026.3.13",
     "kurigram>=2.2.22",
-    "patool>=4.0.4",
 ]
 
 [dependency-groups]

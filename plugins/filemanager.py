@@ -1,9 +1,10 @@
 """File manager commands for compressing and extracting archives."""
 
 import logging
+import shutil
+import time
 from pathlib import Path
 
-from patoolib.util import PatoolError
 from pyrogram.client import Client
 
 from core.config import DOWNLOAD_DIR_PATH
@@ -13,6 +14,13 @@ from utils.archive_utils import unzip_archive, zip_path
 from utils.path_utils import resolve_path_within
 
 logger = logging.getLogger(__name__)
+
+# Set to None when 7z is not installed; checked at command invocation time.
+_SEVENZIP_BIN: str | None = shutil.which("7z")
+
+# Minimum interval (in seconds) between live-progress status message edits.
+# Increase this value to reduce Telegram API edit frequency.
+PROGRESS_THROTTLE_SECONDS: float = 10.0
 
 # Archive extensions accepted by /unzip. Multi-part suffixes (e.g. .tar.gz)
 # are matched against the full filename rather than Path.suffix alone.
@@ -47,7 +55,7 @@ def _has_allowed_extension(path: Path) -> bool:
     category="Files",
     description="Compresses a file or folder in the download directory into a .zip archive.",
     plugin="filemanager",
-    usage="<path>",
+    usage="<path> [password=<secret>]",
     aliases=["compress"],
 )
 async def zip_command(client: Client, message: SafeMessage) -> None:
@@ -65,11 +73,27 @@ async def zip_command(client: Client, message: SafeMessage) -> None:
     """
     del client
 
-    if len(message.command) < 2:
-        await message.reply_text("Usage: `/zip <path>`")
+    if _SEVENZIP_BIN is None:
+        await message.reply_text(
+            "❌ `7z` is not installed or not on PATH. "
+            "Install `p7zip-full` (Debian/Ubuntu) or `p7zip` (Arch/Alpine) and restart the bot."
+        )
         return
 
-    raw_path = " ".join(message.command[1:])
+    if len(message.command) < 2:
+        await message.reply_text("Usage: `/zip <path> [password=<secret>]`")
+        return
+
+    tokens = message.command[1:]
+    password: str | None = None
+    if tokens[-1].startswith("password="):
+        password = tokens[-1].split("=", 1)[1] or None
+        tokens = tokens[:-1]
+    if not tokens:
+        await message.reply_text("Usage: `/zip <path> [password=<secret>]`")
+        return
+
+    raw_path = " ".join(tokens)
     source = resolve_path_within(DOWNLOAD_DIR_PATH, raw_path)
     if source is None:
         await message.reply_text("❌ Path escapes the allowed download directory.")
@@ -83,8 +107,17 @@ async def zip_command(client: Client, message: SafeMessage) -> None:
     else:
         dest_zip = source.with_suffix(".zip")
 
+    last_edit: float = 0.0
+
+    async def _on_progress(pct: str) -> None:
+        nonlocal last_edit
+        now = time.monotonic()
+        if now - last_edit >= PROGRESS_THROTTLE_SECONDS:
+            last_edit = now
+            await status_msg.edit_text(f"⏳ Progress: {pct}")
+
     try:
-        await zip_path(source, dest_zip)
+        await zip_path(source, dest_zip, password=password, on_progress=_on_progress)
     except FileNotFoundError:
         await status_msg.edit_text(f"❌ Path not found: `{rel}`")
         return
@@ -105,7 +138,7 @@ async def zip_command(client: Client, message: SafeMessage) -> None:
     category="Files",
     description="Extracts an archive in the download directory into a same-named folder.",
     plugin="filemanager",
-    usage="<archive.zip>",
+    usage="<archive.zip> [password=<secret>]",
     aliases=["extract"],
 )
 async def unzip_command(client: Client, message: SafeMessage) -> None:
@@ -123,11 +156,27 @@ async def unzip_command(client: Client, message: SafeMessage) -> None:
     """
     del client
 
-    if len(message.command) < 2:
-        await message.reply_text("Usage: `/unzip <archive.zip>`")
+    if _SEVENZIP_BIN is None:
+        await message.reply_text(
+            "❌ `7z` is not installed or not on PATH. "
+            "Install `p7zip-full` (Debian/Ubuntu) or `p7zip` (Arch/Alpine) and restart the bot."
+        )
         return
 
-    raw_path = " ".join(message.command[1:])
+    if len(message.command) < 2:
+        await message.reply_text("Usage: `/unzip <archive.zip> [password=<secret>]`")
+        return
+
+    tokens = message.command[1:]
+    password: str | None = None
+    if tokens[-1].startswith("password="):
+        password = tokens[-1].split("=", 1)[1] or None
+        tokens = tokens[:-1]
+    if not tokens:
+        await message.reply_text("Usage: `/unzip <archive.zip> [password=<secret>]`")
+        return
+
+    raw_path = " ".join(tokens)
     archive = resolve_path_within(DOWNLOAD_DIR_PATH, raw_path)
     if archive is None:
         await message.reply_text("❌ Path escapes the allowed download directory.")
@@ -142,16 +191,24 @@ async def unzip_command(client: Client, message: SafeMessage) -> None:
 
     status_msg = await message.reply_text(f"📦 Extracting `{archive.name}`… Please wait.")
 
+    last_edit: float = 0.0
+
+    async def _on_progress(pct: str) -> None:
+        nonlocal last_edit
+        now = time.monotonic()
+        if now - last_edit >= PROGRESS_THROTTLE_SECONDS:
+            last_edit = now
+            await status_msg.edit_text(f"⏳ Progress: {pct}")
+
     try:
-        out_path = await unzip_archive(archive, archive.parent)
+        out_path = await unzip_archive(
+            archive, archive.parent, password=password, on_progress=_on_progress
+        )
     except FileNotFoundError:
         await status_msg.edit_text(f"❌ Archive not found: `{archive.name}`")
         return
     except FileExistsError as exc:
         await status_msg.edit_text(f"❌ {exc}")
-        return
-    except PatoolError as exc:
-        await status_msg.edit_text(f"❌ Archive error: {exc}")
         return
     except Exception as exc:
         logger.exception("unzip_command failed for archive=%s", archive)
