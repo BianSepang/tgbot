@@ -10,7 +10,8 @@ from pyrogram.client import Client
 from core.config import DOWNLOAD_DIR_PATH
 from core.handler import command
 from core.message import SafeMessage
-from utils.archive_utils import unzip_archive, zip_path
+from utils.archive_utils import ProgressInfo, unzip_archive, zip_path
+from utils.download_upload import build_progress_bar, format_duration, format_size
 from utils.path_utils import resolve_path_within
 
 logger = logging.getLogger(__name__)
@@ -22,8 +23,10 @@ _SEVENZIP_BIN: str | None = shutil.which("7z")
 # Increase this value to reduce Telegram API edit frequency.
 PROGRESS_THROTTLE_SECONDS: float = 10.0
 
-# Archive extensions accepted by /unzip. Multi-part suffixes (e.g. .tar.gz)
-# are matched against the full filename rather than Path.suffix alone.
+# Minimum elapsed time (in seconds) before live progress updates are shown.
+# Operations completing faster than this skip straight to the success message.
+PROGRESS_MIN_DURATION_SECONDS: float = 10.0
+
 EXTRACT_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".zip",
@@ -108,13 +111,29 @@ async def zip_command(client: Client, message: SafeMessage) -> None:
         dest_zip = source.with_suffix(".zip")
 
     last_edit: float = 0.0
+    op_start: float = time.monotonic()
 
-    async def _on_progress(pct: str) -> None:
+    async def _on_progress(info: ProgressInfo) -> None:
         nonlocal last_edit
+        if time.monotonic() - op_start < PROGRESS_MIN_DURATION_SECONDS:
+            return
         now = time.monotonic()
-        if now - last_edit >= PROGRESS_THROTTLE_SECONDS:
-            last_edit = now
-            await status_msg.edit_text(f"⏳ Progress: {pct}")
+        if now - last_edit < PROGRESS_THROTTLE_SECONDS:
+            return
+        last_edit = now
+        bar = build_progress_bar(float(info.pct))
+        total_str = format_size(info.total_bytes) if info.total_bytes else "Unknown"
+        elapsed_text = format_duration(now - op_start, style="compact")
+        lines: list[str] = [
+            f"> **Name :** `{rel}`",
+            "🗜️ Zipping",
+            f"{bar} **{info.pct:.1f}%**",
+            f"**Size :** {format_size(info.bytes_done)} / {total_str}",
+        ]
+        if info.speed > 0:
+            lines.append(f"**Speed :** {format_size(info.speed)}/s")
+        lines.append(f"**Elapsed :** {elapsed_text}")
+        await status_msg.edit_text("\n".join(lines))
 
     try:
         await zip_path(source, dest_zip, password=password, on_progress=_on_progress)
@@ -192,13 +211,29 @@ async def unzip_command(client: Client, message: SafeMessage) -> None:
     status_msg = await message.reply_text(f"📦 Extracting `{archive.name}`… Please wait.")
 
     last_edit: float = 0.0
+    op_start: float = time.monotonic()
 
-    async def _on_progress(pct: str) -> None:
+    async def _on_progress(info: ProgressInfo) -> None:
         nonlocal last_edit
+        if time.monotonic() - op_start < PROGRESS_MIN_DURATION_SECONDS:
+            return
         now = time.monotonic()
-        if now - last_edit >= PROGRESS_THROTTLE_SECONDS:
-            last_edit = now
-            await status_msg.edit_text(f"⏳ Progress: {pct}")
+        if now - last_edit < PROGRESS_THROTTLE_SECONDS:
+            return
+        last_edit = now
+        bar = build_progress_bar(float(info.pct))
+        total_str = format_size(info.total_bytes) if info.total_bytes else "Unknown"
+        elapsed_text = format_duration(now - op_start, style="compact")
+        lines: list[str] = [
+            f"> **Name :** `{archive.name}`",
+            "📦 Extracting",
+            f"{bar} **{info.pct:.1f}%**",
+            f"**Size :** {format_size(info.bytes_done)} / {total_str}",
+        ]
+        if info.speed > 0:
+            lines.append(f"**Speed :** {format_size(info.speed)}/s")
+        lines.append(f"**Elapsed :** {elapsed_text}")
+        await status_msg.edit_text("\n".join(lines))
 
     try:
         out_path = await unzip_archive(

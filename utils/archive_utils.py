@@ -10,19 +10,49 @@ Backend
 All operations delegate to the ``7z`` CLI via ``asyncio.create_subprocess_exec``,
 which keeps the event loop fully non-blocking throughout.  Progress lines emitted
 by ``7z`` on stdout (via ``-bsp1``) are parsed and forwarded to an optional
-``on_progress`` callback on every percentage change.
+``on_progress`` callback on every percentage change, carrying exact byte counts
+and instantaneous speed information.
 """
 
 import asyncio
+import re
 import shutil
 import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import NamedTuple
+
+
+class ProgressInfo(NamedTuple):
+    """Snapshot of archive operation progress at a single point in time.
+
+    Attributes:
+        pct: Completion percentage (0-100).
+        bytes_done: Bytes processed so far; 0 if not yet reported by 7z.
+        total_bytes: Total bytes to process; 0 if not yet known.
+        speed: Instantaneous bytes per second between the last two ticks; 0.0
+            if there is insufficient data to compute a meaningful value.
+    """
+
+    pct: int
+    bytes_done: int
+    total_bytes: int
+    speed: float
+
+
+# Matches 7z's "-bsp1" progress lines, e.g. "  42% 12345678 - file.txt"
+_PROGRESS_RE: re.Pattern[str] = re.compile(r"^\s*(\d+)%(?:\s+(\d+))?")
+
+# Matches total-size header lines emitted before processing begins.
+_SIZE_RE: re.Pattern[str] = re.compile(
+    r"(?:Physical Size|Uncompressed Size)\s*=\s*(\d+)", re.IGNORECASE
+)
 
 
 async def _run_7z(
     cmd: list[str],
-    on_progress: Callable[[str], Awaitable[None]] | None,
+    on_progress: Callable[[ProgressInfo], Awaitable[None]] | None,
 ) -> None:
     """Runs a ``7z`` command, streaming stdout line-by-line for progress.
 
@@ -32,8 +62,8 @@ async def _run_7z(
 
     Args:
         cmd: Full argument list starting with ``"7z"``.
-        on_progress: Optional async callback invoked with a percentage string
-            (e.g. ``"42%"``) whenever 7z reports a new percentage on stdout.
+        on_progress: Optional async callback invoked with a
+            :class:`ProgressInfo` whenever 7z reports a new percentage.
 
     Returns:
         None
@@ -48,24 +78,58 @@ async def _run_7z(
     )
     assert proc.stdout is not None  # guaranteed by stdout=PIPE
 
-    last_pct = ""
+    total_bytes: int = 0
+    last_pct: int = -1
+    last_bytes: int = 0
+    last_tick: float = time.monotonic()
+
     while True:
         try:
             raw = await asyncio.wait_for(proc.stdout.readline(), timeout=5.0)
         except TimeoutError:
-            # No output for 5 s; loop again unless the process already exited.
+            # No output for 5 s — loop again unless the process already exited.
             if proc.returncode is not None:
                 break
             continue
         if not raw:  # b"" = EOF
             break
-        if on_progress is not None and b"%" in raw:
-            line = raw.decode(errors="replace").strip()
-            # 7z progress lines: "  42% - filename.txt" or "100%"
-            pct_str = line.split("%")[0].rsplit(" ", 1)[-1].strip()
-            if pct_str.isdigit() and pct_str != last_pct:
-                last_pct = pct_str
-                await on_progress(f"{pct_str}%")
+
+        line = raw.decode(errors="replace").strip()
+
+        # Detect total-size header lines (appear before processing starts).
+        size_match = _SIZE_RE.search(line)
+        if size_match:
+            candidate = int(size_match.group(1))
+            if candidate > total_bytes:
+                total_bytes = candidate
+            continue
+
+        if on_progress is None or b"%" not in raw:
+            continue
+
+        prog_match = _PROGRESS_RE.match(line)
+        if not prog_match:
+            continue
+
+        pct = int(prog_match.group(1))
+        if pct == last_pct:
+            continue
+        last_pct = pct
+
+        if prog_match.group(2) is not None:
+            bytes_done = int(prog_match.group(2))
+        elif total_bytes:
+            bytes_done = int(pct / 100 * total_bytes)
+        else:
+            bytes_done = 0
+
+        now = time.monotonic()
+        dt = now - last_tick
+        speed = (bytes_done - last_bytes) / dt if dt > 0 and bytes_done >= last_bytes else 0.0
+        last_bytes = bytes_done
+        last_tick = now
+
+        await on_progress(ProgressInfo(pct, bytes_done, total_bytes, speed))
 
     _, stderr_bytes = await proc.communicate()
     if proc.returncode != 0:
@@ -80,7 +144,7 @@ async def zip_path(
     source: Path,
     dest_zip: Path,
     password: str | None = None,
-    on_progress: Callable[[str], Awaitable[None]] | None = None,
+    on_progress: Callable[[ProgressInfo], Awaitable[None]] | None = None,
 ) -> None:
     """Compresses a file or directory into a ``.zip`` archive via ``7z``.
 
@@ -89,8 +153,8 @@ async def zip_path(
         dest_zip: Destination path for the new ``.zip`` file.
         password: Optional encryption password.  Omitted from the command
             when ``None``.
-        on_progress: Optional async callback invoked with a percentage string
-            on each progress update (e.g. ``"42%"``).
+        on_progress: Optional async callback invoked with a
+            :class:`ProgressInfo` on each progress update.
 
     Returns:
         None
@@ -117,7 +181,7 @@ async def unzip_archive(
     archive: Path,
     output_dir: Path,
     password: str | None = None,
-    on_progress: Callable[[str], Awaitable[None]] | None = None,
+    on_progress: Callable[[ProgressInfo], Awaitable[None]] | None = None,
 ) -> Path:
     """Extracts an archive into ``output_dir`` with smart single-entry detection.
 
@@ -137,8 +201,8 @@ async def unzip_archive(
             ``archive.parent``.  Must already exist.
         password: Optional password for encrypted archives.  Omitted from the
             command when ``None``.
-        on_progress: Optional async callback invoked with a percentage string
-            on each progress update (e.g. ``"42%"``).
+        on_progress: Optional async callback invoked with a
+            :class:`ProgressInfo` on each progress update.
 
     Returns:
         Path to the extracted file or directory.
