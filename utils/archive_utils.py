@@ -54,11 +54,13 @@ async def _run_7z(
     cmd: list[str],
     on_progress: Callable[[ProgressInfo], Awaitable[None]] | None,
 ) -> None:
-    """Runs a ``7z`` command, streaming stdout line-by-line for progress.
+    """Runs a ``7z`` command, streaming stdout in chunks and parsing progress.
 
     ``-bsp1`` and ``-bse1`` flags must be included in *cmd* so that both
-    progress and error output are routed to stdout, preventing stderr-buffer
-    deadlocks when stdout is consumed line-by-line.
+    progress and error output are routed to stdout.  Progress is read in raw
+    chunks (not line-by-line) because 7z terminates progress lines with ``\\r``
+    rather than ``\\n`` when stdout is piped; ``readline()`` would block until
+    EOF.
 
     Args:
         cmd: Full argument list starting with ``"7z"``.
@@ -82,19 +84,16 @@ async def _run_7z(
     last_pct: int = -1
     last_bytes: int = 0
     last_tick: float = time.monotonic()
+    # Partial-line buffer: 7z emits progress via \r (not \n), so readline()
+    # would block until EOF.  We read raw chunks and split on both delimiters.
+    buf: bytes = b""
 
-    while True:
-        try:
-            raw = await asyncio.wait_for(proc.stdout.readline(), timeout=5.0)
-        except TimeoutError:
-            # No output for 5 s — loop again unless the process already exited.
-            if proc.returncode is not None:
-                break
-            continue
-        if not raw:  # b"" = EOF
-            break
+    async def _handle_line(raw: bytes) -> None:
+        nonlocal total_bytes, last_pct, last_bytes, last_tick
 
         line = raw.decode(errors="replace").strip()
+        if not line:
+            return
 
         # Detect total-size header lines (appear before processing starts).
         size_match = _SIZE_RE.search(line)
@@ -102,18 +101,18 @@ async def _run_7z(
             candidate = int(size_match.group(1))
             if candidate > total_bytes:
                 total_bytes = candidate
-            continue
+            return
 
         if on_progress is None or b"%" not in raw:
-            continue
+            return
 
         prog_match = _PROGRESS_RE.match(line)
         if not prog_match:
-            continue
+            return
 
         pct = int(prog_match.group(1))
         if pct == last_pct:
-            continue
+            return
         last_pct = pct
 
         if prog_match.group(2) is not None:
@@ -130,6 +129,28 @@ async def _run_7z(
         last_tick = now
 
         await on_progress(ProgressInfo(pct, bytes_done, total_bytes, speed))
+
+    while True:
+        try:
+            chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout=5.0)
+        except TimeoutError:
+            # No output for 5 s — loop again unless the process already exited.
+            if proc.returncode is not None:
+                break
+            continue
+        if not chunk:  # b"" = EOF
+            break
+
+        buf += chunk
+        # Split on \r or \n so that carriage-return progress lines are handled.
+        parts = re.split(rb"[\r\n]", buf)
+        buf = parts[-1]  # keep any incomplete trailing fragment
+        for raw_line in parts[:-1]:
+            await _handle_line(raw_line)
+
+    # Flush any remaining fragment that lacked a terminator.
+    if buf:
+        await _handle_line(buf)
 
     _, stderr_bytes = await proc.communicate()
     if proc.returncode != 0:
