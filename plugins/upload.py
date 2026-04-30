@@ -467,7 +467,6 @@ async def _upload_folder(
     plugin="upload",
     usage="[-gd|-tg] [reply to file | <path in download_dir> | <folder in download_dir> | <https://url>]",
     aliases=["up"],
-    extra_filters=admin_filter,
 )
 async def upload_command(client: Client, message: SafeMessage) -> None:
     """Dispatches a /upload request to a tracked asyncio Task.
@@ -1027,7 +1026,6 @@ async def _run_upload(
     plugin="upload",
     usage="[search term]",
     aliases=["gdl"],
-    extra_filters=admin_filter,
 )
 async def gdlist_command(client: Client, message: SafeMessage) -> None:
     """Lists the contents of the configured Google Drive folder.
@@ -1097,7 +1095,6 @@ async def gdlist_command(client: Client, message: SafeMessage) -> None:
 
 @on_callback_query(
     r"^gdlist:(next|prev):([a-f0-9]{8}):(.*)$",
-    extra_filters=admin_filter,
 )
 async def gdlist_page_callback(client: Client, query: SafeCallbackQuery) -> None:
     """Handles Next / Prev page navigation for /gdlist.

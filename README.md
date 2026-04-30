@@ -166,6 +166,8 @@ Notes:
 - `/cancel <id|all>`: cancel an active download, upload, or `ytdl` job. The ID comes from the shared status panel.
 - `/zip <path> [password=<secret>]` or `/compress <...>`: compress a file or folder inside `download_dir` into a `.zip`
 - `/unzip <archive> [password=<secret>]` or `/extract <...>`: extract a supported archive inside `download_dir`
+- `/upload [-gd|-tg] [reply | <path in download_dir> | <folder in download_dir> | <https://url>]` or `/up`: upload to Telegram by default, or to Google Drive with `-gd`
+- `/gdlist [search]` or `/gdl [search]`: list the configured Google Drive folder, optionally filtered by name
 
 ### Admin-Only Commands
 
@@ -174,8 +176,6 @@ Notes:
 - `/disable <command|plugin>`: disable a command or whole plugin globally
 - `/enable <command|plugin>`: re-enable a disabled command or plugin
 - `/plugins`: list plugins and per-command enabled or disabled status
-- `/upload [-gd|-tg] [reply | <path in download_dir> | <folder in download_dir> | <https://url>]` or `/up`: upload to Telegram by default, or to Google Drive with `-gd`
-- `/gdlist [search]` or `/gdl [search]`: list the configured Google Drive folder, optionally filtered by name
 - `/gddel <fileId | driveLink>` or `/gdd <...>`: delete a Google Drive file or folder by raw ID or supported share link
 - `/eval <python>` or `/ev <python>`: evaluate a Python snippet
 - `/shell <command>` or `/sh <command>`: run a shell command asynchronously
