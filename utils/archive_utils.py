@@ -24,6 +24,18 @@ from pathlib import Path
 from typing import NamedTuple
 
 
+class ArchivePasswordError(RuntimeError):
+    """Base class for archive password failures."""
+
+
+class ArchivePasswordRequired(ArchivePasswordError):
+    """Raised when 7z prompts for a password that was not supplied."""
+
+
+class ArchivePasswordWrong(ArchivePasswordError):
+    """Raised when 7z rejects the supplied password."""
+
+
 class ProgressInfo(NamedTuple):
     """Snapshot of archive operation progress at a single point in time.
 
@@ -81,12 +93,16 @@ async def _run_7z(
         None
 
     Raises:
+        ArchivePasswordRequired: If 7z prompts for a password that was not
+            supplied.
+        ArchivePasswordWrong: If 7z rejects the supplied password.
         RuntimeError: If ``7z`` exits with a non-zero return code.
     """
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        stdin=asyncio.subprocess.DEVNULL,
     )
     assert proc.stdout is not None  # guaranteed by stdout=PIPE
 
@@ -109,6 +125,18 @@ async def _run_7z(
             phase1_eof = True
             break
         line = raw.decode(errors="replace").strip()
+        # Detect password prompts/errors before any processing begins.
+        line_lower = line.lower()
+        if "enter password" in line_lower:
+            proc.kill()
+            await proc.wait()
+            raise ArchivePasswordRequired(
+                "Archive is password-protected but no password was supplied."
+            )
+        if "wrong password" in line_lower:
+            proc.kill()
+            await proc.wait()
+            raise ArchivePasswordWrong("Incorrect password.")
         size_match = _SIZE_RE.search(line)
         if size_match:
             raw_val = size_match.group(1) or size_match.group(2)
@@ -184,13 +212,12 @@ async def zip_path(
 
     Raises:
         FileNotFoundError: If ``source`` does not exist.
-        FileExistsError: If ``dest_zip`` already exists.
         RuntimeError: If ``7z`` exits with a non-zero return code.
     """
     if not source.exists():
         raise FileNotFoundError(f"Source path does not exist: {source}")
     if dest_zip.exists():
-        raise FileExistsError(f"Destination archive already exists: {dest_zip}")
+        await asyncio.to_thread(dest_zip.unlink)
 
     cmd: list[str] = ["7z", "a", "-mx=0"]
     if password:
@@ -232,7 +259,6 @@ async def unzip_archive(
 
     Raises:
         FileNotFoundError: If ``archive`` does not exist.
-        FileExistsError: If the final destination path already exists.
         RuntimeError: If ``7z`` exits with a non-zero return code.
     """
     if not archive.exists():
@@ -269,13 +295,13 @@ async def unzip_archive(
         if len(entries) == 1:
             final = output_dir / entries[0].name
             if final.exists():
-                raise FileExistsError(f"Output already exists: {final.name}")
+                await asyncio.to_thread(shutil.rmtree, str(final), True)
             await asyncio.to_thread(shutil.move, str(entries[0]), str(final))
             await asyncio.to_thread(tmp_dir.rmdir)
         else:
             final = output_dir / archive.stem
             if final.exists():
-                raise FileExistsError(f"Output folder already exists: {final.name}")
+                await asyncio.to_thread(shutil.rmtree, str(final), True)
             await asyncio.to_thread(tmp_dir.rename, final)
 
         return final

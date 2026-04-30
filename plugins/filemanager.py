@@ -10,7 +10,13 @@ from pyrogram.client import Client
 from core.config import DOWNLOAD_DIR_PATH
 from core.handler import command
 from core.message import SafeMessage
-from utils.archive_utils import ProgressInfo, unzip_archive, zip_path
+from utils.archive_utils import (
+    ArchivePasswordRequired,
+    ArchivePasswordWrong,
+    ProgressInfo,
+    unzip_archive,
+    zip_path,
+)
 from utils.download_upload import build_progress_bar, format_duration, format_size
 from utils.path_utils import resolve_path_within
 
@@ -25,7 +31,7 @@ PROGRESS_THROTTLE_SECONDS: float = 10.0
 
 # Minimum elapsed time (in seconds) before live progress updates are shown.
 # Operations completing faster than this skip straight to the success message.
-PROGRESS_MIN_DURATION_SECONDS: float = 10.0
+PROGRESS_MIN_DURATION_SECONDS: float = 5.0
 
 EXTRACT_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -140,9 +146,6 @@ async def zip_command(client: Client, message: SafeMessage) -> None:
     except FileNotFoundError:
         await status_msg.edit_text(f"❌ Path not found: `{rel}`")
         return
-    except FileExistsError:
-        await status_msg.edit_text(f"❌ Output archive already exists: `{dest_zip.name}`")
-        return
     except Exception as exc:
         logger.exception("zip_command failed for path=%s", source)
         await status_msg.edit_text(f"❌ Zip failed: `{exc}`")
@@ -242,8 +245,19 @@ async def unzip_command(client: Client, message: SafeMessage) -> None:
     except FileNotFoundError:
         await status_msg.edit_text(f"❌ Archive not found: `{archive.name}`")
         return
-    except FileExistsError as exc:
-        await status_msg.edit_text(f"❌ {exc}")
+    except ArchivePasswordRequired:
+        logger.warning("unzip_command: password required for archive=%s", archive)
+        await status_msg.edit_text(
+            f"❌ Archive is password-protected.\n"
+            f"Use: `/unzip {archive.name} password=<secret>`"
+        )
+        return
+    except ArchivePasswordWrong:
+        logger.warning("unzip_command: wrong password for archive=%s", archive)
+        await status_msg.edit_text(
+            f"❌ Wrong password.\n"
+            f"Use: `/unzip {archive.name} password=<secret>`"
+        )
         return
     except Exception as exc:
         logger.exception("unzip_command failed for archive=%s", archive)
