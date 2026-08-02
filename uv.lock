@@ -1031,7 +1031,7 @@ dependencies = [
     { name = "kurigram" },
     { name = "meval" },
     { name = "pillow" },
-    { name = "tgcrypto" },
+    { name = "tgrcrypto" },
     { name = "yt-dlp", extra = ["default"] },
 ]
 
@@ -1051,7 +1051,7 @@ requires-dist = [
     { name = "kurigram", specifier = ">=2.2.22" },
     { name = "meval", specifier = ">=1.0.4" },
     { name = "pillow", specifier = ">=12.1.1" },
-    { name = "tgcrypto", specifier = ">=1.2.5" },
+    { name = "tgrcrypto", specifier = ">=1.1.2" },
     { name = "yt-dlp", extras = ["default"], specifier = ">=2026.3.13" },
 ]
 
@@ -1062,10 +1062,21 @@ dev = [
 ]
 
 [[package]]
-name = "tgcrypto"
-version = "1.2.5"
+name = "tgrcrypto"
+version = "1.1.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/33/59/7cf5ced989e3139a791d5452d58cb8994de589576b80f9267ba76d794f6c/TgCrypto-1.2.5.tar.gz", hash = "sha256:9bc2cac6fb9a12ef5b08f3dd500174fe374d89b660cce981f57e3138559cb682", size = 37280, upload-time = "2022-11-11T19:55:11.436Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/90/54/eccb00fb3bd5a8e6855cba70fe9aea6925dc28c2eeeed523c6c271d10668/tgrcrypto-1.1.2.tar.gz", hash = "sha256:6474cc248f94a29e9e9b19a4dc8f61198faae4be61d956159d12d3877d61746d", size = 49445, upload-time = "2026-05-20T00:07:55.144Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/09/23/09b4cdf1227893c53b685a47976f5f2ab9ca863e72b7cfcd05bb0618f775/tgrcrypto-1.1.2-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:60d71e7862987b798fd3b2597423f36016b17acebce09586e790b6d5361121d0", size = 262870, upload-time = "2026-05-20T00:07:34.227Z" },
+    { url = "https://files.pythonhosted.org/packages/02/9e/9649436b60312c3e16a40aaeb39274f61d5928ddb772e3c978d077ff1e24/tgrcrypto-1.1.2-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "sha256:9f229067c15a309ce02fdde26f0e8ae956bba78b2c8ecc618f4ed5649243369d", size = 296961, upload-time = "2026-05-20T00:07:36.001Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/e2/e96fd09f22388f2b27239960ced3764747a28fdb15b081f11ff862a99981/tgrcrypto-1.1.2-cp312-cp312-win_amd64.whl", hash = "sha256:96a88c9711342b1636357d0842711dc874dea9c5cc1c041791282671251a577b", size = 202737, upload-time = "2026-05-20T00:07:37.825Z" },
+    { url = "https://files.pythonhosted.org/packages/05/0c/b4510cc31e1aaf17e3200f3406cc87e94846ea2d35a68d28bfec43c76891/tgrcrypto-1.1.2-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:4a05b2b454d5f79324620bb7e7e8803ac8b8a4f9cd289b9cad97ab4ecc6fabe2", size = 263110, upload-time = "2026-05-20T00:07:39.357Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/15/a8469c54a6dcd0ce3999bf5c0a1e3451a71d8be3d827c89e76c4f278e7a6/tgrcrypto-1.1.2-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "sha256:0bd7fd40e100ba4c3c4f8a2421f1af2ad745f6a425e97691e038c6ed69025d98", size = 297333, upload-time = "2026-05-20T00:07:41.098Z" },
+    { url = "https://files.pythonhosted.org/packages/71/d1/f4784d8930805325b72aa516a8d562636eea65bc5e7a9f04b3befcb9730b/tgrcrypto-1.1.2-cp313-cp313-win_amd64.whl", hash = "sha256:abb7f98c2333b6a59cae2e74f36bb543278e79d906437bd4f02505571507b768", size = 202968, upload-time = "2026-05-20T00:07:42.808Z" },
+    { url = "https://files.pythonhosted.org/packages/7c/47/6788a1a395d2943960fc6044b0ec1262f64f13a59e7b6dc0ec401c7f2c4f/tgrcrypto-1.1.2-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:30fd1c436f5a4cc68b3a54db1d68e55a203c4e173eaaccd1b60e3e2e7299a16a", size = 263103, upload-time = "2026-05-20T00:07:44.358Z" },
+    { url = "https://files.pythonhosted.org/packages/82/c1/b562f48ed5a8c9b973e579ac4d4a28c9b628aee51f408b74b2ad95ef25cf/tgrcrypto-1.1.2-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "sha256:46da0cebeb6c731b63cb4cfa4a7b8ddf392d2f3b24c5fbcdd8c2e18170e05ab6", size = 297201, upload-time = "2026-05-20T00:07:46.289Z" },
+    { url = "https://files.pythonhosted.org/packages/85/c1/1e4093047f5dae8216f170f29cdab650ee7585fbfad08113af0740e1e6bc/tgrcrypto-1.1.2-cp314-cp314-win_amd64.whl", hash = "sha256:760363ce319a90c782f62c3c5912e780e206262c7866de371bbc750bf7ea8f9c", size = 202961, upload-time = "2026-05-20T00:07:48.044Z" },
+]
 
 [[package]]
 name = "typing-extensions"
