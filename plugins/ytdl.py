@@ -32,6 +32,7 @@ from utils.download_upload import (
     update_transfer_status,
 )
 from utils.fileio import file_exists
+from utils.media_utils import FFMPEG_AVAILABLE
 from utils.ytdl_session import get_ytdl_state, get_ytsearch_state
 from utils.ytdl_utils import (
     DownloadProgress,
@@ -85,6 +86,14 @@ async def ytdl_command(client: Client, message: SafeMessage) -> None:
     Returns:
         None
     """
+    if not FFMPEG_AVAILABLE:
+        await message.reply_text(
+            "❌ `ffmpeg` is not installed or not on PATH.\n"
+            "Install `ffmpeg` (Debian/Ubuntu: `sudo apt install ffmpeg`, "
+            "Arch: `sudo pacman -S ffmpeg`) and restart the bot."
+        )
+        return
+
     if len(message.command) < 2:
         await message.reply_text(
             "**Usage:** `/ytdl <URL or search query>`\n\n"

@@ -23,6 +23,13 @@ _THUMBNAIL_EXTENSIONS: list[str] = [".jpg", ".jpeg", ".webp", ".png"]
 _THUMB_MAX_DIM: int = 320
 _THUMB_MAX_BYTES: int = 200 * 1024
 
+FFMPEG_AVAILABLE: bool = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+"""Whether both ``ffmpeg`` and ``ffprobe`` are resolvable on ``PATH``.
+
+Guards features that depend on transcoding, remuxing, or HLS downloads.
+Missing binaries should only disable the related feature, not crash the bot.
+"""
+
 
 class MediaMetadata(TypedDict):
     """Metadata returned by :func:`ffprobe_metadata`."""
