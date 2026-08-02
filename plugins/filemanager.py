@@ -248,15 +248,13 @@ async def unzip_command(client: Client, message: SafeMessage) -> None:
     except ArchivePasswordRequired:
         logger.warning("unzip_command: password required for archive=%s", archive)
         await status_msg.edit_text(
-            f"❌ Archive is password-protected.\n"
-            f"Use: `/unzip {archive.name} password=<secret>`"
+            f"❌ Archive is password-protected.\nUse: `/unzip {archive.name} password=<secret>`"
         )
         return
     except ArchivePasswordWrong:
         logger.warning("unzip_command: wrong password for archive=%s", archive)
         await status_msg.edit_text(
-            f"❌ Wrong password.\n"
-            f"Use: `/unzip {archive.name} password=<secret>`"
+            f"❌ Wrong password.\nUse: `/unzip {archive.name} password=<secret>`"
         )
         return
     except Exception as exc:
