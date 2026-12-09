@@ -12,13 +12,15 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from pyrogram.types import Message
+from pyrogram.client import Client
+from pyrogram.types import Message, ReplyParameters
 
 import utils.download_upload as upload_module
 from core.message import SafeMessage
 from tests.conftest import make_user
 from utils.download_upload import (
     StatusEntry,
+    TelegramUploadMetadata,
     build_panel_text,
     build_progress_bar,
     detect_tg_media_type,
@@ -29,6 +31,7 @@ from utils.download_upload import (
     raise_if_cancelled,
     reset_transfer_status,
     resolve_path_in_download_dir,
+    send_telegram_media,
     tg_message_link,
     update_transfer_status,
 )
@@ -382,3 +385,94 @@ class TestBuildPanelText:
         assert "⚙️ Processing" in text
         assert "**ID :** `p2` | weird" in text
         assert "`unknown`" in text  # empty filename falls back to "unknown"
+
+
+class _RecordingClient:
+    """Fake client recording send_* kwargs; optionally fails video sends."""
+
+    def __init__(self, *, fail_video: bool = False) -> None:
+        self.calls: list[tuple[str, dict[str, object]]] = []
+        self._fail_video = fail_video
+
+    def _sent(self, method: str, kwargs: dict[str, object]) -> Message:
+        self.calls.append((method, kwargs))
+        return cast(Message, SimpleNamespace(id=99))
+
+    async def send_document(self, _chat_id: int, _path: str, **kwargs: object) -> Message:
+        return self._sent("send_document", kwargs)
+
+    async def send_audio(self, _chat_id: int, _path: str, **kwargs: object) -> Message:
+        return self._sent("send_audio", kwargs)
+
+    async def send_video(self, _chat_id: int, _path: str, **kwargs: object) -> Message:
+        if self._fail_video:
+            self.calls.append(("send_video", kwargs))
+            raise RuntimeError("video send failed")
+        return self._sent("send_video", kwargs)
+
+
+def _metadata() -> TelegramUploadMetadata:
+    return TelegramUploadMetadata(
+        duration=3,
+        width=640,
+        height=480,
+        performer=None,
+        track_title=None,
+        thumbnail_path=None,
+    )
+
+
+@pytest.mark.asyncio
+class TestSendTelegramMediaReplyParameters:
+    """Kurigram deprecated ``reply_to_message_id``; sends must use ReplyParameters."""
+
+    async def _send(
+        self,
+        client: _RecordingClient,
+        *,
+        media_type: str,
+        reply_to: int | None,
+        fallback: bool = False,
+    ) -> None:
+        await send_telegram_media(
+            cast(Client, client),
+            chat_id=-100123,
+            file_path=Path("file.bin"),
+            file_name="file.bin",
+            caption="cap",
+            media_type=media_type,  # pyright: ignore[reportArgumentType]
+            progress=None,
+            metadata=_metadata(),
+            fallback_to_document=fallback,
+            reply_to_message_id=reply_to,
+        )
+
+    @pytest.mark.parametrize(
+        ("media_type", "method"),
+        [("document", "send_document"), ("audio", "send_audio"), ("video", "send_video")],
+    )
+    async def test_reply_id_mapped_to_reply_parameters(
+        self, media_type: str, method: str
+    ) -> None:
+        client = _RecordingClient()
+        await self._send(client, media_type=media_type, reply_to=77)
+        called_method, kwargs = client.calls[0]
+        assert called_method == method
+        assert "reply_to_message_id" not in kwargs
+        reply_parameters = cast(ReplyParameters, kwargs["reply_parameters"])
+        assert reply_parameters.message_id == 77
+
+    async def test_no_reply_id_passes_none_reply_parameters(self) -> None:
+        client = _RecordingClient()
+        await self._send(client, media_type="document", reply_to=None)
+        _method, kwargs = client.calls[0]
+        assert kwargs["reply_parameters"] is None
+        assert "reply_to_message_id" not in kwargs
+
+    async def test_document_fallback_keeps_reply_parameters(self) -> None:
+        client = _RecordingClient(fail_video=True)
+        await self._send(client, media_type="video", reply_to=55, fallback=True)
+        assert [m for m, _ in client.calls] == ["send_video", "send_document"]
+        fallback_kwargs = client.calls[1][1]
+        fallback_params = cast(ReplyParameters, fallback_kwargs["reply_parameters"])
+        assert fallback_params.message_id == 55

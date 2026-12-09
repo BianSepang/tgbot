@@ -9,6 +9,7 @@ import urllib.parse
 
 import aiohttp
 from pyrogram.client import Client
+from pyrogram.types import ReplyParameters
 
 from core.config import ADMIN_IDS
 from core.handler import command
@@ -292,7 +293,11 @@ async def _monitor_download(
                     await client.send_message(
                         chat_id,
                         completion_text,
-                        reply_to_message_id=_cmd_msg_id,  # pyright: ignore[reportArgumentType]
+                        reply_parameters=(
+                            ReplyParameters(message_id=_cmd_msg_id)
+                            if _cmd_msg_id is not None
+                            else None
+                        ),
                     )
                 except Exception:
                     await client.send_message(

@@ -7,14 +7,20 @@ download monitor relies on are.
 
 import logging
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import aiohttp
 import pytest
+from pyrogram.client import Client
+from pyrogram.types import Message, ReplyParameters
 
 import utils.aria2_client as aria2_module
+from tests.test_download_upload import make_entry
 from utils.aria2_client import (
     Aria2RPCError,
     Aria2Status,
+    ChatDownloadState,
     _is_expected_shutdown_disconnect,
     bt_name_from_aria2,
     cleanup_file,
@@ -23,6 +29,7 @@ from utils.aria2_client import (
     filepath_from_aria2,
     get_chat_state,
     is_available,
+    refresh_status_message,
 )
 
 
@@ -161,3 +168,38 @@ class TestRpcErrorAndAvailability:
     def test_expected_shutdown_disconnect(self) -> None:
         assert _is_expected_shutdown_disconnect(aiohttp.ClientConnectionError()) is True
         assert _is_expected_shutdown_disconnect(ValueError("x")) is False
+
+
+class _PanelClient:
+    """Fake client capturing the fresh-panel ``send_message`` kwargs."""
+
+    def __init__(self) -> None:
+        self.send_kwargs: dict[str, object] = {}
+
+    async def send_message(self, _chat_id: int, _text: str, **kwargs: object) -> Message:
+        self.send_kwargs = kwargs
+        return cast(Message, SimpleNamespace(id=1234))
+
+
+@pytest.mark.asyncio
+class TestRefreshStatusMessageReplyParameters:
+    """Fresh panels must use ReplyParameters, not the deprecated kwarg."""
+
+    async def test_reply_id_mapped_to_reply_parameters(self) -> None:
+        client = _PanelClient()
+        state = ChatDownloadState()
+        state.generic_entries["e1"] = make_entry()
+        await refresh_status_message(
+            cast(Client, client), -100123, state, reply_to_message_id=321
+        )
+        assert "reply_to_message_id" not in client.send_kwargs
+        reply_parameters = cast(ReplyParameters, client.send_kwargs["reply_parameters"])
+        assert reply_parameters.message_id == 321
+        assert state.status_message is not None
+
+    async def test_no_reply_id_passes_none_reply_parameters(self) -> None:
+        client = _PanelClient()
+        state = ChatDownloadState()
+        state.generic_entries["e1"] = make_entry()
+        await refresh_status_message(cast(Client, client), -100123, state)
+        assert client.send_kwargs["reply_parameters"] is None

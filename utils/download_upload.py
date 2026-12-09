@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from pyrogram.client import Client
-from pyrogram.types import Message
+from pyrogram.types import Message, ReplyParameters
 
 from core.config import DOWNLOAD_DIR_PATH
 from core.message import SafeMessage
@@ -481,7 +481,11 @@ async def send_telegram_media(
             thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
             file_name=file_name,
             progress=progress,  # pyright: ignore[reportArgumentType]
-            reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
+            reply_parameters=(
+                ReplyParameters(message_id=reply_to_message_id)
+                if reply_to_message_id is not None
+                else None
+            ),
         )
 
     if media_type == "document":
@@ -499,7 +503,11 @@ async def send_telegram_media(
                 thumb=thumbnail_path,  # pyright: ignore[reportArgumentType]
                 file_name=file_name,
                 progress=progress,  # pyright: ignore[reportArgumentType]
-                reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
+                reply_parameters=(
+                ReplyParameters(message_id=reply_to_message_id)
+                if reply_to_message_id is not None
+                else None
+            ),
             )
         return await client.send_video(
             chat_id,
@@ -512,7 +520,11 @@ async def send_telegram_media(
             file_name=file_name,
             supports_streaming=True,
             progress=progress,  # pyright: ignore[reportArgumentType]
-            reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
+            reply_parameters=(
+                ReplyParameters(message_id=reply_to_message_id)
+                if reply_to_message_id is not None
+                else None
+            ),
         )
     except Exception:
         if not fallback_to_document:

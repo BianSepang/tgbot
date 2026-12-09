@@ -15,6 +15,7 @@ from typing import Literal, TypedDict, cast
 
 import aiohttp
 from pyrogram.client import Client
+from pyrogram.types import ReplyParameters
 
 from core.config import DOWNLOAD_DIR, STATUS_MESSAGE_EDIT_INTERVAL_SECONDS
 from core.message import SafeMessage
@@ -1083,13 +1084,16 @@ async def refresh_status_message(
     if state.status_message is not None:
         await state.status_message.edit_text(text)
     else:
-        state.status_message = SafeMessage(
-            await client.send_message(
-                chat_id,
-                text,
-                reply_to_message_id=reply_to_message_id,  # pyright: ignore[reportArgumentType]
-            )
+        sent_message = await client.send_message(
+            chat_id,
+            text,
+            reply_parameters=(
+                ReplyParameters(message_id=reply_to_message_id)
+                if reply_to_message_id is not None
+                else None
+            ),
         )
+        state.status_message = SafeMessage(sent_message) if sent_message is not None else None
     state.last_edit = now
 
 
