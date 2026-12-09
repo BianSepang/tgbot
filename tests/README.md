@@ -7,7 +7,7 @@ the real `bot_state.db` or your real `config.toml` values.
 
 ```bash
 uv sync --group dev
-uv run pytest -q        # 361 tests
+uv run pytest -q        # 364 tests
 uv run ruff check .
 uv run pyright
 ```

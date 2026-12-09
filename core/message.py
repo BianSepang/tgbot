@@ -272,7 +272,7 @@ class SafeMessage:
             Local file path as a string, or ``None`` if unavailable.
         """
         result = await self._msg.download(
-            **kwargs,  # pyright: ignore[reportArgumentType]
+            **kwargs,  # pyright: ignore[reportArgumentType, reportCallIssue]
         )
         return result if isinstance(result, str) else None
 

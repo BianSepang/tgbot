@@ -429,7 +429,7 @@ async def download_command(client: Client, message: SafeMessage) -> None:
     input_kind: str = ""  # "url" | "magnet" | "torrent_url" | "replied_doc" | "attached_doc"
     replied = message.reply_to_message
     replied_doc = replied.document if replied is not None else None
-    replied_doc_name = replied_doc.file_name if replied_doc is not None else ""
+    replied_doc_name = (replied_doc.file_name or "") if replied_doc is not None else ""
 
     if (
         replied is not None
