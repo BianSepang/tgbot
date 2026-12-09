@@ -219,6 +219,7 @@ Reply to a `.torrent` file and start the download:
 ## Runtime Notes
 
 - The bot creates `download_dir` on startup and uses it for downloads plus temporary upload staging. All user-supplied local paths are confined to this directory; attempts to escape it are rejected.
+- On startup, once the client is connected, the bot logs an info line confirming it is running along with the bot's name, username, and numeric ID (falling back to a plain running message if the identity cannot be fetched).
 - `bot_state.db` stores disabled command state, disabled plugin state, and restart confirmation metadata. Everything else is in-memory only — status panels, `ytdl`/`gdlist` callback sessions, the aria2 task registry, and the Drive token cache are lost on restart.
 - `aria2c` is started automatically on launch if the binary is available, listening on `localhost:6800` RPC only. Stopping the daemon removes partial downloads and `.aria2` sidecar files inside `download_dir`.
 - The shared per-chat status panel merges aria2 downloads with tracked upload and `ytdl` operations.

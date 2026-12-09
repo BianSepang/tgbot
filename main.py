@@ -105,6 +105,29 @@ async def _shutdown() -> None:
         logger.error("Error closing database connection: %s", exc)
 
 
+async def _log_bot_identity(app: Client) -> None:
+    """Logs the running bot's name, username, and ID.
+
+    Best-effort only: a failure to fetch the identity must not prevent
+    startup, so any error falls back to a plain "Bot is running." line.
+
+    Args:
+        app: Connected Pyrogram ``Client`` instance.
+
+    Returns:
+        None
+    """
+    try:
+        me = app.me or await app.get_me()
+    except Exception as exc:
+        logger.warning("Could not fetch bot identity: %s", exc)
+        logger.info("Bot is running.")
+        return
+    name = me.full_name or me.first_name or "unknown"
+    username = f"@{me.username}" if me.username else "unknown"
+    logger.info("Bot is running: name=%s username=%s id=%s.", name, username, me.id)
+
+
 async def main() -> _ExitReason:
     """Async entrypoint: initialises services, runs the bot, and tears down.
 
@@ -140,7 +163,7 @@ async def main() -> _ExitReason:
     exit_reason = _ExitReason.CLEAN
     try:
         async with app:
-            logger.info("Bot is running.")
+            await _log_bot_identity(app)
             restart_info = await pop_restart_message()
             if restart_info is not None:
                 chat_id, message_id = restart_info
