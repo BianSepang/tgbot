@@ -38,8 +38,8 @@ upload_mode = "document"
 download_dir = "downloads"
 
 # [OPTIONAL] Minimum seconds between edits of the shared status message.
-# Must be greater than 0. Defaults to 3.0 when omitted or invalid.
-status_message_edit_interval = 3.0
+# Must be greater than 0. Defaults to 10.0 when omitted or invalid.
+status_message_edit_interval = 10.0
 
 
 [ytdl]
