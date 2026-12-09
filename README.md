@@ -263,8 +263,9 @@ Run checks:
 ```bash
 uv run ruff check .
 uv run pyright
+uv run pytest -q
 ```
 
-There is currently no automated test suite in this repository; `ruff` and `pyright` are the only checks. See `AGENTS.md` for contributor/agent conventions (handler wiring, access model, protected commands, path confinement, and state ownership).
+The hermetic test suite in `tests/` covers config/path confinement, access filters, SQLite state, handler/plugin wiring, message proxies, formatting/panel rendering, yt-dlp validation, and archive/aria2/Drive helpers with external processes and network faked — see `tests/README.md` for scope and rationale. See `AGENTS.md` for contributor/agent conventions (handler wiring, access model, protected commands, path confinement, and state ownership).
 
 When extending the bot, keep handlers in `plugins/` small and move shared logic into `utils/` or `core/`. New commands should normally use `@command(...)` or `@on_callback_query(...)` so help registration and enable-disable wiring stay automatic.

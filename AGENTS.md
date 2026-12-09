@@ -7,7 +7,7 @@ Guidance for AI agents and contributors. `README.md` is the user-facing truth; t
 - Async Telegram bot: aria2c downloads, yt-dlp downloads, Telegram/Google Drive uploads, `7z` archives, admin control commands.
 - Stack: Python `>=3.12`, `asyncio`, `uv`, `kurigram` (Pyrogram-compatible client; import as `pyrogram`), `aiohttp`, `aiosqlite`, `yt-dlp`, `meval`, `pillow`.
 - Size: 32 `.py` files, ~11.9k lines. Entry point: `main.py`.
-- No automated test suite exists. Only checks: `ruff` + `pyright` (see Commands).
+- Hermetic pytest suite in `tests/` (361 tests; no Telegram/network/binaries needed — externals faked). See `tests/README.md` for scope and rationale.
 
 ## Commands
 
@@ -16,6 +16,7 @@ uv sync                          # runtime deps
 uv sync --group dev              # + ruff, pyright
 cp config.sample.toml config.toml  # required before any import of core.config (see Gotchas)
 uv run python main.py            # run bot
+uv run pytest -q                 # hermetic test suite (tests/)
 uv run ruff check .
 uv run pyright
 ```
@@ -27,6 +28,7 @@ External binaries probed at runtime/import: `aria2c`, `ffmpeg`, `ffprobe`, `7z`.
 | Path | Owns |
 |---|---|
 | `main.py` | Startup order (dirs → DB → aria2 daemon → plugins → handler registration), signal handling, restart loop (max 3 consecutive, `BOT_RESTART_COUNT` env, `os.execve`) |
+| `tests/` | Hermetic pytest suite (see `tests/README.md`): guards, wiring, persistence, rendering; externals faked, temp SQLite/`tmp_path`, never real `config.toml` values |
 | `core/config.py` | TOML parsing/validation, path resolution, all config constants. **Executed at import** — missing `config.toml`/`api_id`/`api_hash`/`bot_token` calls `sys.exit(1)` |
 | `core/handler.py` | `@command(...)`, `@on_callback_query(...)`, deferred `_pending_handlers` queue, `register_handlers(client)` |
 | `core/filters.py` | `base_access_filter`, `admin_filter`, `enabled_filter(command, plugin)` |
@@ -92,5 +94,5 @@ External binaries probed at runtime/import: `aria2c`, `ffmpeg`, `ffprobe`, `7z`.
 2. New/changed commands: use `@command`/`@on_callback_query` with correct `plugin=` key (must match `PLUGIN_COMMANDS_MAP` semantics), aliases listed there, `extra_filters=admin_filter` for admin-only.
 3. Schema changes: extend `utils/state_db.py:init_db` tables; there are no migrations.
 4. Update `README.md` command reference + runtime notes in the same change, especially anything destructive, permission-granting, or dependency-gating.
-5. Run `uv run ruff check .` and `uv run pyright` (config targets py312, line length 100). No test suite to run — say so in summaries instead of inventing test results.
+5. Run `uv run pytest -q`, `uv run ruff check .` and `uv run pyright` (config targets py312, line length 100). Behaviour changes to guards/wiring/rendering need tests in `tests/` (isolate global registries with `clean_registries`; fake externals with monkeypatch/tmp DB — see `tests/README.md`).
 6. Keep comments/docstrings concise; match surrounding style (heavy `TypedDict` use, module docstrings, `asyncio.to_thread` for blocking IO).
