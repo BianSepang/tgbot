@@ -19,6 +19,7 @@ from utils.direct_link_generator.base import (
     DirectLinkGenerator,
     ResolvedLink,
 )
+from utils.direct_link_generator.buzzheavier import BuzzHeavierGenerator
 from utils.ytdl_utils import validate_url
 
 __all__ = [
@@ -145,3 +146,7 @@ async def resolve_direct_link(
         source_url=url,
         generator=matched.name,
     )
+
+
+# Built-in generators, in registration (matching-priority) order.
+register_generator(BuzzHeavierGenerator())

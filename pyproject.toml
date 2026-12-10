@@ -15,6 +15,7 @@ dependencies = [
     "yt-dlp[default]>=2026.3.13",
     "kurigram>=2.2.28",
     "tgrcrypto>=1.1.2",
+    "curl-cffi>=0.17.1",
 ]
 
 [dependency-groups]

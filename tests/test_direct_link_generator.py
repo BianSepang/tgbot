@@ -9,8 +9,9 @@ the user-facing detection notice, and module-named logging.
 import asyncio
 import logging
 import re
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import cast
 
 import pytest
@@ -27,6 +28,7 @@ from tests.conftest import FakeClient, make_chat, make_user
 from tests.test_download_upload import make_entry
 from utils.aria2_client import ChatDownloadState
 from utils.direct_link_generator.base import DirectLinkError, ResolvedLink
+from utils.direct_link_generator.buzzheavier import BuzzHeavierGenerator
 from utils.download_upload import TelegramUploadMetadata
 
 pytestmark = pytest.mark.usefixtures("clean_registries")
@@ -315,3 +317,140 @@ class TestUploadFlow:
 
 async def _noop_options(_gid: str) -> dict[str, str]:
     return {}
+
+
+BUZZ_URL = "https://buzzheavier.com/euy7e9x8msz6"
+BUZZ_DIRECT = "https://ts.buzzheavier.com/d/euy7e9x8msz6?v=tok123"
+BUZZ_LANDING_HTML = (
+    "<html><head><title>movie.mkv - BuzzHeavier</title></head><body>"
+    '<p class="file-name">movie.mkv</p>'
+    '<span class="size">1.2 GB</span>'
+    '<a class="download-btn" hx-get="/euy7e9x8msz6/download?'
+    't=MTE3MDIwMDAwMDA=.signature">Download</a>'
+    '<a hx-get="/euy7e9x8msz6/download?t=MTE3MDIwMDAwMDA=.sig2&amp;alt=true">Mirror</a>'
+    "</body></html>"
+)
+
+
+class _FakeCurlResponse:
+    def __init__(self, status_code: int, text: str, headers: dict[str, str]) -> None:
+        self.status_code = status_code
+        self.text = text
+        self.headers = headers
+
+
+def _install_fake_curl(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    landing_status: int = 200,
+    landing_html: str = BUZZ_LANDING_HTML,
+    download_status: int = 204,
+    redirect: str | None = BUZZ_DIRECT,
+) -> list[dict[str, object]]:
+    """Replaces curl_cffi with a scripted landing/download session."""
+    calls: list[dict[str, object]] = []
+
+    class _FakeSession:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeSession":
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def get(
+            self, url: str, headers: dict[str, str] | None = None, **_kwargs: object
+        ) -> _FakeCurlResponse:
+            calls.append({"url": url, "headers": headers})
+            if "/download?" in url:
+                hdrs = {"hx-redirect": redirect} if redirect else {}
+                return _FakeCurlResponse(download_status, "", hdrs)
+            return _FakeCurlResponse(landing_status, landing_html, {})
+
+    package = ModuleType("curl_cffi")
+    requests_module = ModuleType("curl_cffi.requests")
+    requests_module.AsyncSession = _FakeSession  # pyright: ignore[reportAttributeAccessIssue]
+    package.requests = requests_module  # pyright: ignore[reportAttributeAccessIssue]
+    monkeypatch.setitem(sys.modules, "curl_cffi", package)
+    monkeypatch.setitem(sys.modules, "curl_cffi.requests", requests_module)
+    return calls
+
+
+class TestBuzzHeavierPattern:
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://buzzheavier.com/euy7e9x8msz6",
+            "https://www.buzzheavier.com/euy7e9x8msz6",
+            "http://buzzheavier.com/euy7e9x8msz6",
+            "https://buzzheavier.com/euy7e9x8msz6/",
+            "https://buzzheavier.com/euy7e9x8msz6?ref=x",
+            "https://buzzheavier.com/euy7e9x8msz6/download?t=abc.def",
+        ],
+    )
+    def test_matches_buzzheavier_urls(self, url: str) -> None:
+        assert BuzzHeavierGenerator.pattern.search(url)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://evilbuzzheavier.com/euy7e9x8msz6",
+            "https://buzzheavier.com.evil.example/euy7e9x8msz6",
+            "https://buzzheavier.com/abc",
+            "https://example.com/euy7e9x8msz6",
+            "magnet:?xt=urn:btih:abc",
+        ],
+    )
+    def test_rejects_lookalikes(self, url: str) -> None:
+        assert BuzzHeavierGenerator.pattern.search(url) is None
+
+
+@pytest.mark.asyncio
+class TestBuzzHeavierGenerate:
+    async def test_extracts_direct_link_and_filename(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = _install_fake_curl(monkeypatch)
+        result = await BuzzHeavierGenerator().generate(BUZZ_URL)
+
+        assert result["direct_url"] == BUZZ_DIRECT
+        assert result["filename"] == "movie.mkv"
+        assert result["headers"] is None
+        assert result["source_url"] == BUZZ_URL
+        assert result["generator"] == "buzzheavier"
+        # Landing fetched once, then exactly ONE /download request with HX header.
+        assert calls[0]["url"] == BUZZ_URL
+        download_calls = [c for c in calls if "/download?" in str(c["url"])]
+        assert len(download_calls) == 1
+        assert download_calls[0]["headers"] == {"HX-Request": "true"}
+
+    async def test_landing_blocked_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_fake_curl(monkeypatch, landing_status=403)
+        with pytest.raises(DirectLinkError, match="landing page returned HTTP 403"):
+            await BuzzHeavierGenerator().generate(BUZZ_URL)
+
+    async def test_missing_download_path_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_fake_curl(monkeypatch, landing_html="<html>no button here</html>")
+        with pytest.raises(DirectLinkError, match="no hx-get download path"):
+            await BuzzHeavierGenerator().generate(BUZZ_URL)
+
+    async def test_missing_hx_redirect_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_fake_curl(monkeypatch, redirect=None)
+        with pytest.raises(DirectLinkError, match="no HX-Redirect"):
+            await BuzzHeavierGenerator().generate(BUZZ_URL)
+
+    async def test_foreign_redirect_target_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_fake_curl(monkeypatch, redirect="https://evil.example/steal")
+        with pytest.raises(DirectLinkError, match="unexpected HX-Redirect target"):
+            await BuzzHeavierGenerator().generate(BUZZ_URL)
+
+    async def test_resolver_integration(
+        self, registry: list[FakeGenerator], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        registry.append(BuzzHeavierGenerator())  # pyright: ignore[reportArgumentType]
+        _install_fake_curl(monkeypatch)
+        result = await dlg.resolve_direct_link(BUZZ_URL)
+        assert result["direct_url"] == BUZZ_DIRECT
+        assert result["generator"] == "buzzheavier"
