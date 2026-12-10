@@ -164,7 +164,7 @@ Notes:
 - `/start`: greet the user
 - `/ping`: show current bot latency
 - `/help`: open the interactive help menu (categories are dynamic; disabled commands/plugins are tagged `[disabled]`)
-- `/download <url|magnet:|torrent-url>` or `/dl <...>`: download a direct file, magnet link, torrent URL, or `.torrent` attachment into `download_dir`. Also accepts a message with a `.torrent` attachment, or replying to a `.torrent` file. Remote `.torrent` files are capped at 10 MB. The completed file is **not** sent automatically — the reply gives its local path, then use `/upload`. Downloads stall-cancel after 30 minutes without progress.
+- `/download <url|magnet:|torrent-url>` or `/dl <...>`: download a direct file, magnet link, torrent URL, or `.torrent` attachment into `download_dir`. Also accepts a message with a `.torrent` attachment, or replying to a `.torrent` file. Remote `.torrent` files are capped at 10 MB. The completed file is **not** sent automatically — the reply gives its local path, then use `/upload`. Downloads stall-cancel after 30 minutes without progress. Plain URLs first pass through the direct-link resolver (`utils/direct_link_generator/`): when a registered regex generator matches, the bot announces it, generates a direct URL (with any needed headers/filename), and downloads that instead; with no match or on generator failure it falls back to the original URL. URL-mode `/upload` resolves the same way.
 - `/ytdl <url or search query>`: interactive media downloader and search flow. Requires `ffmpeg` + `ffprobe`. A URL offers Audio/Video, then a format list (up to 8 video formats; audio formats deduplicated by codec/bitrate), then a native/MP3 (audio) or native/MP4 (video) output choice where applicable. A text query searches YouTube (10 results) and continues through the same flow. The result is uploaded to Telegram and temporary files are deleted.
 - `/cancel <id|all>`: cancel an active download, upload, or `ytdl` job by ID prefix from the shared status panel. Ambiguous prefixes list matches instead of cancelling. `/cancel all` cancels every active operation owned by the caller; admins can cancel any operation in the chat.
 - `/zip <path> [password=<secret>]` or `/compress <...>`: store a file or folder inside `download_dir` into a `.zip` (stored, no compression; an existing destination `.zip` is overwritten). `password=` is only recognized as the final token.
@@ -246,6 +246,7 @@ Reply to a `.torrent` file and start the download:
 - `utils/media_utils.py`: ffprobe metadata, thumbnail processing/extraction
 - `utils/path_utils.py`, `utils/fileio.py`: path confinement, folder collection, async file helpers
 - `utils/torrent_utils.py`: magnet/torrent detection, bounded `.torrent` fetch
+- `utils/direct_link_generator/`: regex-matched direct-link resolution shared by `/download` and URL-mode `/upload` (fallback to the original URL)
 - `utils/help_registry.py`, `utils/control_helpers.py`, `utils/state_db.py`: help/command registries, enable-disable logic, SQLite state
 - `utils/lifecycle.py`: shared restart signal
 - `generate_gdrive_credentials.py`: helper for producing an OAuth2 authorized-user credentials file

@@ -35,6 +35,7 @@ from utils.aria2_client import (
     remove_download,
     tell_status,
 )
+from utils.direct_link_generator import match_generator, resolve_direct_link
 from utils.download_upload import (
     MediaType,
     StatusEntry,
@@ -677,10 +678,22 @@ async def _run_upload(
                     )
                     return
 
+                generator = match_generator(path_arg)
+                if generator is not None:
+                    status_entry["status"] = "processing"
+                    status_entry["filename"] = generator.name
+                    await _update_panel(force=True)
+                resolved_link = await resolve_direct_link(path_arg, generator=generator)
+                _raise_if_cancelled(cancel_event, status_entry)
+
                 url_dl_start: float = time.time()
 
                 try:
-                    gid = await add_uri(path_arg)
+                    gid = await add_uri(
+                        resolved_link["direct_url"],
+                        headers=resolved_link["headers"],
+                        out=resolved_link["filename"],
+                    )
 
                     # Resolve initial filename from aria2c RPC.
                     try:

@@ -34,6 +34,7 @@ from utils.aria2_client import (
     remove_download,
     tell_status,
 )
+from utils.direct_link_generator import match_generator, resolve_direct_link
 from utils.fileio import file_exists, remove_file
 from utils.torrent_utils import download_torrent_file, is_magnet, is_torrent_url
 from utils.ytdl_utils import validate_url
@@ -484,10 +485,34 @@ async def download_command(client: Client, message: SafeMessage) -> None:
     try:
         if input_kind == "url":
             url_arg = message.command[1]
-            gid = await add_uri(url_arg)
-            parsed = urllib.parse.urlparse(url_arg)
-            initial_name = os.path.basename(parsed.path) or "download"
+            generator = match_generator(url_arg)
+            resolve_notice: SafeMessage | None = None
+            if generator is not None:
+                resolve_notice = await message.reply_text(
+                    f"🔗 **Direct link detected** via `{generator.name}`"
+                    " — generating direct link…"
+                )
+            resolved = await resolve_direct_link(url_arg, generator=generator)
+            gid = await add_uri(
+                resolved["direct_url"],
+                headers=resolved["headers"],
+                out=resolved["filename"],
+            )
+            parsed = urllib.parse.urlparse(resolved["direct_url"])
+            initial_name = (
+                resolved["filename"]
+                or os.path.basename(parsed.path)
+                or os.path.basename(urllib.parse.urlparse(url_arg).path)
+                or "download"
+            )
             source_url = url_arg
+            if resolve_notice is not None:
+                if resolved["generator"] is None:
+                    await resolve_notice.edit_text(
+                        "⚠️ Could not generate a direct link — trying the original URL."
+                    )
+                else:
+                    await resolve_notice.edit_text("✅ Direct link generated — downloading…")
 
         elif input_kind == "magnet":
             mag_arg = message.command[1]

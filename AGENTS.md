@@ -6,8 +6,8 @@ Guidance for AI agents and contributors. `README.md` is the user-facing truth; t
 
 - Async Telegram bot: aria2c downloads, yt-dlp downloads, Telegram/Google Drive uploads, `7z` archives, admin control commands.
 - Stack: Python `>=3.12`, `asyncio`, `uv`, `kurigram` (Pyrogram-compatible client; import as `pyrogram`), `aiohttp`, `aiosqlite`, `yt-dlp`, `meval`, `pillow`.
-- Size: 32 `.py` files, ~11.9k lines. Entry point: `main.py`.
-- Hermetic pytest suite in `tests/` (371 tests; no Telegram/network/binaries needed — externals faked). See `tests/README.md` for scope and rationale.
+- Size: 34 `.py` files, ~12k lines. Entry point: `main.py`.
+- Hermetic pytest suite in `tests/` (381 tests; no Telegram/network/binaries needed — externals faked). See `tests/README.md` for scope and rationale.
 
 ## Commands
 
@@ -43,6 +43,7 @@ External binaries probed at runtime/import: `aria2c`, `ffmpeg`, `ffprobe`, `7z`.
 | `utils/media_utils.py` | ffprobe metadata, thumbnail processing (Pillow) / extraction (ffmpeg); `FFMPEG_AVAILABLE` import-time probe |
 | `utils/path_utils.py`, `utils/fileio.py` | Path confinement under `download_dir`, folder walking (skips symlinks), async file IO |
 | `utils/torrent_utils.py` | Magnet/torrent-URL detection, `.torrent` fetch capped at 10 MB |
+| `utils/direct_link_generator/` | Regex-matched direct-link resolution (`base.py` protocol + ordered registry in `__init__.py`): link → generator → direct URL → aria2c, fallback to original URL on no-match/failure/unsafe output. Shared by `/download` URL branch and URL-mode `/upload`; add a host = new module + `register_generator(...)` import in `__init__.py` |
 | `utils/help_registry.py` | `HELP_REGISTRY`, `COMMAND_PLUGIN_MAP`, `PLUGIN_COMMANDS_MAP` (populated by `@command`) |
 | `utils/state_db.py` | SQLite `bot_state.db`: disabled commands/plugins, restart message; `PROTECTED_COMMANDS` |
 | `utils/control_helpers.py` | Enable/disable target resolution, ambiguity keyboard, apply helpers |

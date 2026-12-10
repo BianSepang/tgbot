@@ -7,7 +7,7 @@ the real `bot_state.db` or your real `config.toml` values.
 
 ```bash
 uv sync --group dev
-uv run pytest -q        # 371 tests
+uv run pytest -q        # 381 tests
 uv run ruff check .
 uv run pyright
 ```
@@ -55,6 +55,7 @@ quietly:
 | `test_download_upload.py` | progress bars, size/duration formatting, panel text, cancellation, media naming/typing |
 | `test_ytdl_utils.py` | URL SSRF guard, format-id allow-list, codec labels, session-owner checks, button dedup/cap |
 | `test_torrent_utils.py` | magnet/torrent-URL detection |
+| `test_direct_link_generator.py` | direct-link registry/resolver (fallback, SSRF re-validation, timeout, filename sanitize), `/download` notice+resolve flow, `/upload` processing+resolve flow |
 | `test_control_helpers.py` | enable/disable target resolution, ambiguous keyboard, apply-helper replies |
 | `test_archive_utils.py` | `7z` command shape, password errors, exit codes, progress parsing, unzip layout (fake subprocess) |
 | `test_aria2_helpers.py` | aria2 status interpretation, filepath/dirpath rules, sidecar cleanup |
