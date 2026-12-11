@@ -315,6 +315,70 @@ class TestUploadFlow:
         ]
         assert "processing" in panel_statuses
 
+    async def test_html_download_aborted_before_upload(
+        self,
+        registry: list[FakeGenerator],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        _ = registry  # no generator: plain URL path also sniffs the result
+        html_file = tmp_path / "file.zip"
+        html_file.write_bytes(b"<!DOCTYPE html><html>challenge</html>")
+        send_called = False
+
+        async def _fake_add_uri(url_: str, **_kwargs: object) -> str:
+            _ = url_
+            return "gidUPHTML1"
+
+        async def _fake_tell_status(_gid: str) -> dict[str, object]:
+            return {
+                "status": "complete",
+                "totalLength": "38",
+                "completedLength": "38",
+                "downloadSpeed": "0",
+                "files": [{"path": str(html_file)}],
+            }
+
+        async def _fake_probe(*_args: object, **_kwargs: object) -> TelegramUploadMetadata:
+            return TelegramUploadMetadata(
+                duration=0, width=0, height=0, performer=None,
+                track_title=None, thumbnail_path=None,
+            )
+
+        async def _fake_send(*_args: object, **_kwargs: object) -> Message:
+            nonlocal send_called
+            send_called = True
+            return cast(Message, SimpleNamespace(id=5))
+
+        async def _noop(*_args: object, **_kwargs: object) -> None:
+            return None
+
+        monkeypatch.setattr(upload_module, "is_available", lambda: True)
+        monkeypatch.setattr(upload_module, "add_uri", _fake_add_uri)
+        monkeypatch.setattr(upload_module, "get_option", _noop_options)
+        monkeypatch.setattr(upload_module, "tell_status", _fake_tell_status)
+        monkeypatch.setattr(upload_module, "_probe_telegram_upload_metadata", _fake_probe)
+        monkeypatch.setattr(upload_module, "_send_telegram_media", _fake_send)
+        monkeypatch.setattr(upload_module, "refresh_status_message", _noop)
+
+        message, replies, _edits = _command_message(
+            ["upload", "https://other.example/file.zip"]
+        )
+        status_entry = make_entry(status="pending", filename="preparing…")
+        await _run_upload(
+            cast(Client, FakeClient()),
+            message,
+            "up123456",
+            status_entry,
+            asyncio.Event(),
+            "tg",
+            ["https://other.example/file.zip"],
+        )
+
+        assert send_called is False
+        assert not html_file.exists()
+        assert any("Download aborted" in r and "HTML page" in r for r in replies)
+
 
 async def _noop_options(_gid: str) -> dict[str, str]:
     return {}

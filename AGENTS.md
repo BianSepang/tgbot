@@ -7,7 +7,7 @@ Guidance for AI agents and contributors. `README.md` is the user-facing truth; t
 - Async Telegram bot: aria2c downloads, yt-dlp downloads, Telegram/Google Drive uploads, `7z` archives, admin control commands.
 - Stack: Python `>=3.12`, `asyncio`, `uv`, `kurigram` (Pyrogram-compatible client; import as `pyrogram`), `aiohttp`, `aiosqlite`, `yt-dlp`, `meval`, `pillow`.
 - Size: 34 `.py` files, ~12k lines. Entry point: `main.py`.
-- Hermetic pytest suite in `tests/` (415 tests; no Telegram/network/binaries needed — externals faked). See `tests/README.md` for scope and rationale.
+- Hermetic pytest suite in `tests/` (430 tests; no Telegram/network/binaries needed — externals faked). See `tests/README.md` for scope and rationale.
 
 ## Commands
 
@@ -77,6 +77,7 @@ External binaries probed at runtime/import: `aria2c`, `ffmpeg`, `ffprobe`, `7z`.
 - aria2 daemon flags: localhost RPC 6800, split 10, max concurrent 1000, `--seed-time=0`, `--max-upload-limit=1K`, tracker list fetched from ngosang at startup (best-effort) — `utils/aria2_client.py:start_daemon`.
 - ytdl engine order: aria2c direct streams → ffmpeg for HLS → yt-dlp built-in for adaptive (`http_dash_segments`, `ism`, `f4m`). Search is `ytsearch10:`; video buttons capped at 8 deduped by (height, codec, is_hls).
 - URL validation (`utils/ytdl_utils.py:validate_url`): http/https only, literal private/loopback IPs rejected, **hostnames not DNS-resolved** — known SSRF caveat, don't regress the IP checks.
+- HTML-result guard: completed aria2 downloads are content-sniffed (`utils/download_upload.py:is_html_file`); HTML pages are deleted and reported with a persistent abort message (panel entries are cleaned up on completion and vanish silently), in both `/download` monitor and URL-mode `/upload`. Directory results are exempt.
 - Drive: token cache in module globals (single-flight via lock), uploads resumable with 1/2/4/8/16 s backoff, list page size 20, `supportsAllDrives=true`.
 - Debug commands are admin-only by design (`/eval` via `meval` with `client/message/asyncio/os/re/sys` in scope; `/shell` 120 s timeout; >4096 chars sent as `.txt` file).
 

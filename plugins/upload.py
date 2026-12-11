@@ -47,6 +47,9 @@ from utils.download_upload import (
     detect_tg_media_type as _detect_tg_media_type,
 )
 from utils.download_upload import (
+    is_html_file as _is_html_file,
+)
+from utils.download_upload import (
     make_transfer_progress_callback as _make_transfer_progress_callback,
 )
 from utils.download_upload import (
@@ -776,6 +779,15 @@ async def _run_upload(
 
                     file_path = Path(aria2_dl_path)
                     file_name = file_path.name
+                    if await _is_html_file(file_path):
+                        # The link served an HTML page instead of a file:
+                        # delete it and abort instead of uploading the page.
+                        await cleanup_file(file_path, logger)
+                        await message.reply_text(
+                            "❌ **Download aborted:** the link returned an HTML page, "
+                            "not a file. The downloaded HTML file was deleted."
+                        )
+                        return
                     temp_downloaded = True
                     logger.info(
                         "command=upload url_download_complete upload_id=%s gid=%s path=%s",

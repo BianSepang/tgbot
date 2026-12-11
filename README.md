@@ -224,6 +224,7 @@ Reply to a `.torrent` file and start the download:
 - `aria2c` is started automatically on launch if the binary is available, listening on `localhost:6800` RPC only. Stopping the daemon removes partial downloads and `.aria2` sidecar files inside `download_dir`.
 - The shared per-chat status panel merges aria2 downloads with tracked upload and `ytdl` operations.
 - `/cancel all` cancels every active operation owned by the caller; admins can cancel any active operation in the chat.
+- Completed URL downloads are sniffed for HTML content (`utils.download_upload.is_html_file`): when a link serves an HTML page instead of a file, the download is aborted, the HTML file (and any `.aria2` sidecar) is deleted, and a persistent abort message is sent — the status panel alone is cleaned up on completion and would otherwise disappear without explanation. This applies to `/download` and URL-mode `/upload`.
 - `/restart` persists the reply message ID so the next boot can confirm that the restart succeeded.
 - Successful `/upload` deletes local source file(s); failed uploads keep local sources. Replied-media and URL-mode temporary files are always cleaned up, as are `ytdl` downloads after Telegram upload. Completed `/download` files are kept until uploaded or removed manually.
 - Every Google Drive upload is granted anyone-with-the-link reader permission. For folder uploads the permission is applied once to the configured root folder.

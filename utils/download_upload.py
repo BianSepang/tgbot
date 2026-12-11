@@ -13,6 +13,7 @@ from pyrogram.types import Message, ReplyParameters
 
 from core.config import DOWNLOAD_DIR_PATH
 from core.message import SafeMessage
+from utils.fileio import close_file, open_binary, seek_and_read
 from utils.media_utils import ffprobe_metadata, process_thumbnail
 from utils.path_utils import resolve_user_path_within
 
@@ -309,6 +310,43 @@ def detect_tg_media_type(file_path: Path) -> MediaType:
         if mime.startswith("video/"):
             return "video"
     return "document"
+
+
+async def is_html_file(file_path: Path) -> bool:
+    """Sniffs a downloaded file's first bytes for an HTML page.
+
+    Some links serve an HTML error/challenge page instead of a file;
+    aria2c happily saves it under the URL's filename. Callers treat a
+    positive result as a failed download (delete + notify) rather than
+    keeping or uploading the page.
+
+    Args:
+        file_path: Local path of the completed download to inspect.
+
+    Returns:
+        ``True`` when the content (after an optional BOM/whitespace)
+        starts with a doctype, ``<html``, or an XML prolog wrapping an
+        ``<html`` element. ``False`` for real payloads and on any read
+        error (sniffing must never block an otherwise valid download).
+    """
+    try:
+        handle = await open_binary(file_path)
+    except OSError:
+        return False
+    try:
+        head = await seek_and_read(handle, 0, 4096)
+    except OSError:
+        return False
+    finally:
+        await close_file(handle)
+
+    start = head
+    if start.startswith(b"\xef\xbb\xbf"):
+        start = start[3:]
+    start = start.lstrip(b" \t\r\n").lower()
+    if start.startswith((b"<!doctype html", b"<html")):
+        return True
+    return start.startswith(b"<?xml") and b"<html" in head.lower()
 
 
 def media_file_name(message: SafeMessage) -> str | None:

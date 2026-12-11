@@ -26,6 +26,7 @@ from utils.download_upload import (
     detect_tg_media_type,
     format_duration,
     format_size,
+    is_html_file,
     make_transfer_progress_callback,
     media_file_name,
     raise_if_cancelled,
@@ -476,3 +477,40 @@ class TestSendTelegramMediaReplyParameters:
         fallback_kwargs = client.calls[1][1]
         fallback_params = cast(ReplyParameters, fallback_kwargs["reply_parameters"])
         assert fallback_params.message_id == 55
+
+
+@pytest.mark.asyncio
+class TestIsHtmlFile:
+    @pytest.mark.parametrize(
+        "content",
+        [
+            b"<!DOCTYPE html><html>challenge</html>",
+            b"<html lang=\"en\">oops</html>",
+            b"<HTML>upper</HTML>",
+            b"  \r\n\t<html>leading whitespace</html>",
+            b"\xef\xbb\xbf<html>bom</html>",
+            b"<?xml version=\"1.0\"?><html>xhtml</html>",
+        ],
+    )
+    async def test_html_pages_detected(self, content: bytes, tmp_path: Path) -> None:
+        target = tmp_path / "download.bin"
+        target.write_bytes(content)
+        assert await is_html_file(target) is True
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            b"PK\x03\x04fake-zip-payload",
+            b"%PDF-1.7 real pdf",
+            b"plain text, not a page",
+            b"",
+            b"<?xml version=\"1.0\"?><rss>feed</rss>",
+        ],
+    )
+    async def test_real_payloads_not_flagged(self, content: bytes, tmp_path: Path) -> None:
+        target = tmp_path / "download.bin"
+        target.write_bytes(content)
+        assert await is_html_file(target) is False
+
+    async def test_missing_file_returns_false(self, tmp_path: Path) -> None:
+        assert await is_html_file(tmp_path / "missing.bin") is False

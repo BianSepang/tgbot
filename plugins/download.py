@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import urllib.parse
+from pathlib import Path
 
 import aiohttp
 from pyrogram.client import Client
@@ -35,6 +36,7 @@ from utils.aria2_client import (
     tell_status,
 )
 from utils.direct_link_generator import match_generator, resolve_direct_link
+from utils.download_upload import is_html_file
 from utils.fileio import file_exists, remove_file
 from utils.torrent_utils import download_torrent_file, is_magnet, is_torrent_url
 from utils.ytdl_utils import validate_url
@@ -261,13 +263,13 @@ async def _monitor_download(
 
         if aria2_status in {"complete", "seeding"}:
             result_path = await dirpath_from_aria2(status)
+            is_dir = False
             if result_path is not None:
                 is_dir = await asyncio.to_thread(os.path.isdir, result_path)
                 path_exists = is_dir or await file_exists(result_path)
             else:
                 path_exists = False
             if result_path is not None and path_exists:
-                _download_succeeded = True
                 _cmd_msg_id: int | None = None
 
                 async with state.lock:
@@ -275,36 +277,72 @@ async def _monitor_download(
                     if _cmd_entry is not None:
                         _cmd_msg_id = _cmd_entry["command_message_id"]
 
-                rel_path = os.path.relpath(result_path)
-                is_dir = await asyncio.to_thread(os.path.isdir, result_path)
-                if is_dir:
-                    file_count = len(status.get("files", []))
-                    completion_text = f"✅ **Downloaded:** `{rel_path}/` — {file_count} file(s)"
+                if not is_dir and await is_html_file(Path(result_path)):
+                    # The link served an HTML page (error/challenge/landing
+                    # page) instead of a file. Delete it and tell the user
+                    # with a persistent message — the panel entry alone is
+                    # cleaned up right after and would vanish unexplained.
+                    await cleanup_file(result_path, logger)
+                    logger.info(
+                        "command=download aborted gid=%s path=%s url=%s "
+                        "user_id=%d chat_id=%d reason=html_content",
+                        gid,
+                        result_path,
+                        _entry_url,
+                        _entry_user_id,
+                        chat_id,
+                    )
+                    # No panel update here: cleanup deletes the panel right
+                    # after, so it would only flash for a split second.
+                    abort_text = (
+                        "❌ **Download aborted:** the link returned an HTML page, "
+                        "not a file. The downloaded HTML file was deleted."
+                    )
+                    try:
+                        await client.send_message(
+                            chat_id,
+                            abort_text,
+                            reply_parameters=(
+                                ReplyParameters(message_id=_cmd_msg_id)
+                                if _cmd_msg_id is not None
+                                else None
+                            ),
+                        )
+                    except Exception:
+                        await client.send_message(chat_id, abort_text)
                 else:
-                    completion_text = f"✅ **Downloaded:** `{rel_path}`"
-                logger.info(
-                    "command=download complete gid=%s path=%s url=%s user_id=%d chat_id=%d",
-                    gid,
-                    rel_path,
-                    _entry_url,
-                    _entry_user_id,
-                    chat_id,
-                )
-                try:
-                    await client.send_message(
+                    _download_succeeded = True
+                    rel_path = os.path.relpath(result_path)
+                    if is_dir:
+                        file_count = len(status.get("files", []))
+                        completion_text = (
+                            f"✅ **Downloaded:** `{rel_path}/` — {file_count} file(s)"
+                        )
+                    else:
+                        completion_text = f"✅ **Downloaded:** `{rel_path}`"
+                    logger.info(
+                        "command=download complete gid=%s path=%s url=%s user_id=%d chat_id=%d",
+                        gid,
+                        rel_path,
+                        _entry_url,
+                        _entry_user_id,
                         chat_id,
-                        completion_text,
-                        reply_parameters=(
-                            ReplyParameters(message_id=_cmd_msg_id)
-                            if _cmd_msg_id is not None
-                            else None
-                        ),
                     )
-                except Exception:
-                    await client.send_message(
-                        chat_id,
-                        completion_text,
-                    )
+                    try:
+                        await client.send_message(
+                            chat_id,
+                            completion_text,
+                            reply_parameters=(
+                                ReplyParameters(message_id=_cmd_msg_id)
+                                if _cmd_msg_id is not None
+                                else None
+                            ),
+                        )
+                    except Exception:
+                        await client.send_message(
+                            chat_id,
+                            completion_text,
+                        )
             else:
                 async with state.lock:
                     if gid in state.entries:
