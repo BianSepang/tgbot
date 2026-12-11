@@ -29,6 +29,7 @@ from tests.test_download_upload import make_entry
 from utils.aria2_client import ChatDownloadState
 from utils.direct_link_generator.base import DirectLinkError, ResolvedLink
 from utils.direct_link_generator.buzzheavier import BuzzHeavierGenerator
+from utils.direct_link_generator.fuckingfast import FuckingFastGenerator
 from utils.download_upload import TelegramUploadMetadata
 
 pytestmark = pytest.mark.usefixtures("clean_registries")
@@ -454,3 +455,155 @@ class TestBuzzHeavierGenerate:
         result = await dlg.resolve_direct_link(BUZZ_URL)
         assert result["direct_url"] == BUZZ_DIRECT
         assert result["generator"] == "buzzheavier"
+
+
+FF_URL = "https://fuckingfast.co/aeyhadq7vdzg"
+FF_DIRECT = "https://dl.fuckingfast.co/dl/signedtoken123"
+FF_HTML = (
+    "<html><body>"
+    '<span class="text-xl">archive.rar</span>'
+    '<button hx-post="/f/aeyhadq7vdzg/go">DOWNLOAD</button>'
+    "</body></html>"
+)
+
+
+def _install_fake_curl_ff(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    landing_status: int = 200,
+    landing_html: str = FF_HTML,
+    go_status: int = 200,
+    redirect: str | None = FF_DIRECT,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Replaces curl_cffi with a scripted landing-GET / go-POST session."""
+    get_calls: list[dict[str, object]] = []
+    post_calls: list[dict[str, object]] = []
+
+    class _FakeSession:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeSession":
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def get(self, url: str, **_kwargs: object) -> _FakeCurlResponse:
+            get_calls.append({"url": url})
+            return _FakeCurlResponse(landing_status, landing_html, {})
+
+        async def post(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            data: object = None,
+            **_kwargs: object,
+        ) -> _FakeCurlResponse:
+            post_calls.append({"url": url, "headers": headers, "data": data})
+            hdrs = {"hx-redirect": redirect} if redirect else {}
+            return _FakeCurlResponse(go_status, "", hdrs)
+
+    package = ModuleType("curl_cffi")
+    requests_module = ModuleType("curl_cffi.requests")
+    requests_module.AsyncSession = _FakeSession  # pyright: ignore[reportAttributeAccessIssue]
+    package.requests = requests_module  # pyright: ignore[reportAttributeAccessIssue]
+    monkeypatch.setitem(sys.modules, "curl_cffi", package)
+    monkeypatch.setitem(sys.modules, "curl_cffi.requests", requests_module)
+    return get_calls, post_calls
+
+
+class TestFuckingFastPattern:
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://fuckingfast.co/aeyhadq7vdzg",
+            "https://www.fuckingfast.co/aeyhadq7vdzg",
+            "http://fuckingfast.co/aeyhadq7vdzg/",
+            "https://fuckingfast.co/aeyhadq7vdzg#archive.rar",
+            "https://fuckingfast.co/f/aeyhadq7vdzg/go",
+        ],
+    )
+    def test_matches_fuckingfast_urls(self, url: str) -> None:
+        assert FuckingFastGenerator.pattern.search(url)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://evilfuckingfast.co/aeyhadq7vdzg",
+            "https://fuckingfast.co.evil.example/aeyhadq7vdzg",
+            "https://fuckingfast.co/abc",
+            "https://buzzheavier.com/euy7e9x8msz6",
+            "https://example.com/aeyhadq7vdzg",
+        ],
+    )
+    def test_rejects_lookalikes(self, url: str) -> None:
+        assert FuckingFastGenerator.pattern.search(url) is None
+
+
+@pytest.mark.asyncio
+class TestFuckingFastGenerate:
+    async def test_extracts_direct_link_and_filename(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        get_calls, post_calls = _install_fake_curl_ff(monkeypatch)
+        result = await FuckingFastGenerator().generate(FF_URL)
+
+        assert result["direct_url"] == FF_DIRECT
+        assert result["filename"] == "archive.rar"
+        assert result["headers"] is None
+        assert result["source_url"] == FF_URL
+        assert result["generator"] == "fuckingfast"
+        assert get_calls == [{"url": FF_URL}]
+        # Exactly ONE /go POST with the site's HX header and empty body.
+        assert post_calls == [
+            {
+                "url": "https://fuckingfast.co/f/aeyhadq7vdzg/go",
+                "headers": {"HX-Request": "true"},
+                "data": "",
+            }
+        ]
+
+    async def test_fragment_filename_used_when_page_has_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_fake_curl_ff(
+            monkeypatch,
+            landing_html='<button hx-post="/f/aeyhadq7vdzg/go">DOWNLOAD</button>',
+        )
+        result = await FuckingFastGenerator().generate(f"{FF_URL}#My%20File.rar")
+        assert result["filename"] == "My File.rar"
+        assert result["direct_url"] == FF_DIRECT
+
+    async def test_landing_blocked_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_fake_curl_ff(monkeypatch, landing_status=403)
+        with pytest.raises(DirectLinkError, match="landing page returned HTTP 403"):
+            await FuckingFastGenerator().generate(FF_URL)
+
+    async def test_missing_go_path_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_fake_curl_ff(monkeypatch, landing_html="<html>no button here</html>")
+        with pytest.raises(DirectLinkError, match="no hx-post '/go' path"):
+            await FuckingFastGenerator().generate(FF_URL)
+
+    async def test_missing_hx_redirect_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_fake_curl_ff(monkeypatch, redirect=None)
+        with pytest.raises(DirectLinkError, match="no HX-Redirect"):
+            await FuckingFastGenerator().generate(FF_URL)
+
+    async def test_foreign_redirect_targets_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_fake_curl_ff(monkeypatch, redirect="https://evil.example/dl/steal")
+        with pytest.raises(DirectLinkError, match="unexpected HX-Redirect target"):
+            await FuckingFastGenerator().generate(FF_URL)
+
+        _install_fake_curl_ff(monkeypatch, redirect="https://dl.fuckingfast.co/other")
+        with pytest.raises(DirectLinkError, match="unexpected HX-Redirect target"):
+            await FuckingFastGenerator().generate(FF_URL)
+
+    async def test_resolver_integration(
+        self, registry: list[FakeGenerator], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        registry.append(FuckingFastGenerator())  # pyright: ignore[reportArgumentType]
+        _install_fake_curl_ff(monkeypatch)
+        result = await dlg.resolve_direct_link(FF_URL)
+        assert result["direct_url"] == FF_DIRECT
+        assert result["generator"] == "fuckingfast"

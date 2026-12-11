@@ -7,7 +7,7 @@ Guidance for AI agents and contributors. `README.md` is the user-facing truth; t
 - Async Telegram bot: aria2c downloads, yt-dlp downloads, Telegram/Google Drive uploads, `7z` archives, admin control commands.
 - Stack: Python `>=3.12`, `asyncio`, `uv`, `kurigram` (Pyrogram-compatible client; import as `pyrogram`), `aiohttp`, `aiosqlite`, `yt-dlp`, `meval`, `pillow`.
 - Size: 34 `.py` files, ~12k lines. Entry point: `main.py`.
-- Hermetic pytest suite in `tests/` (398 tests; no Telegram/network/binaries needed — externals faked). See `tests/README.md` for scope and rationale.
+- Hermetic pytest suite in `tests/` (415 tests; no Telegram/network/binaries needed — externals faked). See `tests/README.md` for scope and rationale.
 
 ## Commands
 
